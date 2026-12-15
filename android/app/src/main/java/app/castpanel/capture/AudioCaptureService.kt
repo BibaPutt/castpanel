@@ -581,7 +581,13 @@ class AudioCaptureService : Service() {
         // NOTE: projection.stop() fires our own onStop callback; running is
         // already false so the callback becomes a no-op. Projection token is
         // single-use per session — the next cast requests fresh consent.
-        runCatching { projection?.stop() }
+        // WH025 field fix 2: stop() is TOKEN-wide — it also fires the
+        // video lane's onStop, which ended the mirror 3 s after this
+        // lane-local death (field 2026-12-15 23:26:33). While video is
+        // live, leave the shared projection running.
+        if (!videoLive) {
+            runCatching { projection?.stop() }
+        }
         projection = null
         restoreMusicVolume()
         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
