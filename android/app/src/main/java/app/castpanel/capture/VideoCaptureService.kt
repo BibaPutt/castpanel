@@ -83,6 +83,8 @@ class VideoCaptureService : Service() {
     @Volatile private var lastAgeUs: Long = 0L
     @Volatile private var lastSentWallUs: Long = 0L
     @Volatile private var lastEncoderRestartMs: Long = 0L
+    @Volatile private var lastNudgeMs: Long = 0L
+    @Volatile private var stallNudges: Int = 0
     // Sender pacing (field finding): unpaced 6 Mbps IDR bursts over wlan
     // tail-dropped in the phone TX queue (~45% AU completion at the Pi).
     // Token bucket refilled at 10 Mbps, burst credit 128 KB, slept on the
@@ -263,8 +265,31 @@ class VideoCaptureService : Service() {
             if (!running.get() || publisher?.playing() != true) continue
             val last = lastAuUptimeMs
             val now = SystemClock.uptimeMillis()
-            if (last > 0L && now - last > 3_500L && now - lastStallRestartMs > 8_000L) {
+            if (last <= 0L || now - last <= 3_500L) continue
+            if (stallNudges < 3 && now - lastNudgeMs > 3_000L) {
+                // Field fix 6: the MTK c2 encoder ignores
+                // KEY_REPEAT_PREVIOUS_FRAME_AFTER — a static screen
+                // emits nothing after the first frame and the Pi's 10 s
+                // RTP timeout ends the cast. Before restarting the
+                // encoder, nudge it: sync-frame request + same-size VD
+                // resize to force HWC to recompose one frame into the
+                // encoder surface. Up to 3 nudges, then restart below.
+                lastNudgeMs = now
+                stallNudges++
+                lastAuUptimeMs = now // grace window for the nudged AU
+                Log.w(TAG, "stall nudge #$stallNudges: sync-frame request + same-size VD resize")
+                runCatching {
+                    encoder?.setParameters(android.os.Bundle().apply {
+                        putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+                    })
+                }
+                runCatching {
+                    val s = spec
+                    if (s != null) virtualDisplay?.resize(s.width, s.height, densityDpi)
+                }
+            } else if (now - lastStallRestartMs > 8_000L) {
                 lastStallRestartMs = now
+                stallNudges = 0
                 lastAuUptimeMs = now // grace window for the new encoder's first AU
                 val m = resources.displayMetrics
                 Log.e(TAG, "stall watchdog: no encoder AU for ${(now - last) / 1000}s — restarting encoder at ${m.widthPixels}x${m.heightPixels}")
@@ -485,9 +510,19 @@ class VideoCaptureService : Service() {
             }
             when {
                 outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED ->
-                    Log.i(TAG, "encoder output format: ${enc.outputFormat}")
+                    Log.i(TAG, "encoder output format: ${runCatching { enc.outputFormat }.getOrNull()}")
                 outIdx >= 0 -> {
-                    val out = enc.getOutputBuffer(outIdx)
+                    val out = try {
+                        enc.getOutputBuffer(outIdx)
+                    } catch (t: Throwable) {
+                        // Codec released under us by an encoder restart:
+                        // exit this drain loop quietly (the new drain
+                        // thread owns the new codec). Unguarded, this
+                        // threw on the drain thread and killed the whole
+                        // process (field 2026-12-16 01:03 crash).
+                        Log.w(TAG, "getOutputBuffer failed, drain loop exiting", t)
+                        break
+                    }
                     if (out != null && info.size > 0) {
                         val bytes = ByteArray(info.size)
                         out.position(info.offset)
@@ -509,6 +544,7 @@ class VideoCaptureService : Service() {
                         } else {
                             handleAu(nals, info.presentationTimeUs, bytes)
                             lastAuUptimeMs = SystemClock.uptimeMillis()
+                            stallNudges = 0
                             auCount++
                             if (!firstAuLogged) {
                                 firstAuLogged = true
