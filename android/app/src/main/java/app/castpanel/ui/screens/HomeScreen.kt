@@ -67,6 +67,8 @@ import app.castpanel.ui.components.ReceiverChip
 import app.castpanel.ui.components.ReceiverState
 import app.castpanel.ui.components.SquirclePill
 import app.castpanel.ui.components.TransportBar
+import app.castpanel.ui.components.WatchTransportBar
+import app.castpanel.ui.ControlTarget
 import app.castpanel.ui.theme.AccentRed
 
 /**
@@ -108,6 +110,8 @@ fun HomeScreen(
     val audioDiag by AudioCaptureState.diag.collectAsState()
     val transportNotice by state.transportNotice.collectAsState()
     val linkState by state.linkState.collectAsState()
+    val controlTarget by state.controlTarget.collectAsState()
+    val watchStatus by state.watchStatus.collectAsState()
     val sharedLink by state.sharedLink.collectAsState()
     val context = LocalContext.current
 
@@ -403,41 +407,78 @@ fun HomeScreen(
             )
 
             Spacer(Modifier.height(6.dp))
-            TransportBar(
-                isPlaying = nowPlaying.isPlaying,
-                enabled = nowPlaying.hasSession && mediaAccess,
-                onPlayPause = state::transportToggle,
-                onPrevious = state::transportPrevious,
-                onNext = state::transportNext,
-            )
-            if (transportNotice != null) {
-                Spacer(Modifier.height(6.dp))
+            // WH025 PATCH: exactly one control target. Pi -> TV player
+            // bar from Pi watch.status; mirror LIVE -> disabled bar;
+            // otherwise the phone source bar (unchanged).
+            if (controlTarget == ControlTarget.Pi) {
+                WatchTransportBar(
+                    status = watchStatus,
+                    onPlayPause = state::watchTogglePlay,
+                    onSkipBack = { state.watchSeekRel(-10.0) },
+                    onSkipForward = { state.watchSeekRel(10.0) },
+                    onSeekTo = state::watchSeekTo,
+                    onCycleSpeed = state::watchCycleSpeed,
+                    onToggleCaptions = state::watchToggleCaptions,
+                    onVolume = state::watchSetVolume,
+                )
+                Spacer(Modifier.height(2.dp))
                 Text(
-                    text = transportNotice!!,
+                    text = if (watchStatus == null) "Syncing with the TV player…"
+                    else "Controlling the TV player",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-            } else if (!mediaAccess) {
-                Spacer(Modifier.height(6.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
+            } else if (videoLive) {
+                TransportBar(
+                    isPlaying = true,
+                    enabled = false,
+                    onPlayPause = {},
+                    onPrevious = {},
+                    onNext = {},
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = "LIVE screen mirror — transport controls are disabled.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else {
+                TransportBar(
+                    isPlaying = nowPlaying.isPlaying,
+                    enabled = nowPlaying.hasSession && mediaAccess,
+                    onPlayPause = state::transportToggle,
+                    onPrevious = state::transportPrevious,
+                    onNext = state::transportNext,
+                )
+                if (transportNotice != null) {
+                    Spacer(Modifier.height(6.dp))
                     Text(
-                        text = "Transport needs notification access",
+                        text = transportNotice!!,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    TextButton(onClick = {
-                        context.startActivity(
-                            Intent(AndroidSettings.ACTION_NOTIFICATION_LISTENER_SETTINGS),
+                } else if (!mediaAccess) {
+                    Spacer(Modifier.height(6.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = "Transport needs notification access",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
-                    }) { Text("Open settings") }
+                        TextButton(onClick = {
+                            context.startActivity(
+                                Intent(AndroidSettings.ACTION_NOTIFICATION_LISTENER_SETTINGS),
+                            )
+                        }) { Text("Open settings") }
+                    }
+                } else if (!nowPlaying.hasSession) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = "No playing app found — controls light up when a session is active.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
-            } else if (!nowPlaying.hasSession) {
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    text = "No playing app found — controls light up when a session is active.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
             }
 
             Spacer(Modifier.height(10.dp))

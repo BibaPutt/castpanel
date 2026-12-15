@@ -98,4 +98,21 @@ internal object WsProtocol {
 
     fun sessionCommand(action: String): JSONObject =
         JSONObject().put("type", "session.command").put("action", action)
+
+    // WH025 Pi-routed transport (the Watch session lives on the Pi).
+    fun commandSeek(positionSec: Double): JSONObject =
+        sessionCommand("seek").put("position", positionSec)
+
+    fun commandSeekRel(deltaSec: Double): JSONObject =
+        sessionCommand("seek_rel").put("delta", deltaSec)
+
+    fun commandSpeed(speed: Double): JSONObject =
+        sessionCommand("speed").put("speed", speed)
+
+    /** sid null -> the Pi turns captions off. */
+    fun commandSid(sid: Int?): JSONObject =
+        sessionCommand("sid").put("sid", sid ?: -1)
+
+    fun commandVolume(value: Int): JSONObject =
+        sessionCommand("volume").put("value", value)
 }

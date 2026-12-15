@@ -1403,7 +1403,10 @@ def _send_watch_status():
             return
         pos = _link_time_pos()
         sid_v = _mpv_get("sid")
-        sid_n = int(sid_v) if isinstance(sid_v, int) else None
+        # mpv reports False/"no" with no subtitle track; bool is an int
+        # subclass in Python and track ids start at 1 \u2014 normalize both.
+        sid_n = sid_v if (isinstance(sid_v, int) and not isinstance(sid_v, bool)
+                          and sid_v > 0) else None
         sender({"type": "watch.status",
                 "position": round(float(pos), 3) if pos is not None else None,
                 "duration": round(float(STATE.link_duration or 0), 3),
@@ -3474,6 +3477,7 @@ class Handler(BaseHTTPRequestHandler):
                     self._send_json({"type": "session.state",
                                      "state": "paused" if action == "pause" else "playing",
                                      "title": STATE.link_title})
+                    time.sleep(0.05)
                     _send_watch_status()
                 else:
                     self._send_json({"type": "error", "error": "unknown_command"})

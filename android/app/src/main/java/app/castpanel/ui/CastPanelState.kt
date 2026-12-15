@@ -60,6 +60,19 @@ sealed interface LinkUiState {
     data class Failed(val message: String) : LinkUiState
 }
 
+/** WH025 PATCH: who the transport bar drives — exactly one, never both. */
+enum class ControlTarget { Phone, Pi }
+
+/** WH025: latest Pi watch.status snapshot (null = not synced yet). */
+data class WatchStatusUi(
+    val positionSec: Double?,
+    val durationSec: Double,
+    val paused: Boolean,
+    val speed: Float,
+    val sid: Int?,
+    val title: String,
+)
+
 /** Playing app's media session (M2 MediaSessionMonitor poll). */
 data class NowPlaying(
     val title: String = "",
@@ -135,6 +148,17 @@ class CastPanelState(context: Context) {
     private val _linkState = MutableStateFlow<LinkUiState>(LinkUiState.Idle)
     val linkState: StateFlow<LinkUiState> = _linkState.asStateFlow()
 
+    // WH025 PATCH: explicit control target. Pi iff a Watch link session
+    // is active on the Pi (WaitingPiAck counts: the Pi owns playback
+    // from session.start and commands land there immediately). The
+    // bar then drives the Pi ONLY and renders watch.status; the phone
+    // source path is untouched. Cleared outside Playing/WaitingPiAck.
+    private val _controlTarget = MutableStateFlow(ControlTarget.Phone)
+    val controlTarget: StateFlow<ControlTarget> = _controlTarget.asStateFlow()
+    private val _watchStatus = MutableStateFlow<WatchStatusUi?>(null)
+    val watchStatus: StateFlow<WatchStatusUi?> = _watchStatus.asStateFlow()
+    @Volatile private var lastSubSid: Int? = null
+
     // WH024: last link source text + bookmark key (the bookmark is the
     // Pi position at session end; the next cast of the same link resumes).
     @Volatile private var lastLinkText = ""
@@ -201,6 +225,23 @@ class CastPanelState(context: Context) {
         control.onMediaKey = { key -> dispatchMediaKey(key) }
         control.onSessionState = { state, error, title, position, duration ->
             onLinkSessionState(state, error, title, position, duration)
+        }
+        control.onWatchStatus = { position, duration, paused, speed, sid, title, _ ->
+            if (sid != null) lastSubSid = sid
+            _watchStatus.value =
+                WatchStatusUi(position, duration, paused, speed.toFloat(), sid, title)
+        }
+        // WH025 PATCH: the target follows the Pi-acked link state only.
+        scope.launch {
+            _linkState.collect { ls ->
+                val pi = ls is LinkUiState.Playing || ls is LinkUiState.WaitingPiAck
+                val target = if (pi) ControlTarget.Pi else ControlTarget.Phone
+                if (_controlTarget.value != target) {
+                    _controlTarget.value = target
+                    Log.i(TAG, "control target -> $target (link=${ls::class.simpleName})")
+                }
+                if (!pi) _watchStatus.value = null
+            }
         }
         control.onWatchReresolve = { rung, reason, position ->
             onWatchReresolve(rung, reason, position)
@@ -646,7 +687,56 @@ class CastPanelState(context: Context) {
      * dispatchMediaButtonEvent path was ignored by Media3 sessions — the
      * buttons looked dead.) The outcome lands in [transportNotice].
      */
+    // WH025 PATCH: Pi-routed transport. Rendered status comes only
+    // from Pi watch.status (WH015 §3) — no optimistic flips here.
+    fun watchTogglePlay() {
+        val paused = _watchStatus.value?.paused ?: false
+        control.sendJson(WsProtocol.sessionCommand(if (paused) "play" else "pause"))
+        Log.i(TAG, "control target=pi: ${if (paused) "play" else "pause"}")
+    }
+
+    fun watchSeekRel(deltaSec: Double) {
+        control.sendJson(WsProtocol.commandSeekRel(deltaSec))
+        Log.i(TAG, "control target=pi: seek_rel $deltaSec")
+    }
+
+    fun watchSeekTo(positionSec: Double) {
+        control.sendJson(WsProtocol.commandSeek(positionSec))
+        Log.i(TAG, "control target=pi: seek ${positionSec}s")
+    }
+
+    fun watchCycleSpeed() {
+        val cur = _watchStatus.value?.speed ?: 1f
+        val speeds = listOf(0.75f, 1f, 1.25f, 1.5f, 2f)
+        val next = speeds[((speeds.indexOfFirst { it == cur } + 1).coerceAtLeast(0)) % speeds.size]
+        control.sendJson(WsProtocol.commandSpeed(next.toDouble()))
+        Log.i(TAG, "control target=pi: speed $cur -> $next")
+    }
+
+    fun watchToggleCaptions() {
+        val sid = _watchStatus.value?.sid
+        val next = if (sid != null) null else (lastSubSid ?: 1)
+        control.sendJson(WsProtocol.commandSid(next))
+        Log.i(TAG, "control target=pi: captions sid=$sid -> $next")
+    }
+
+    fun watchSetVolume(value: Int) {
+        control.sendJson(WsProtocol.commandVolume(value.coerceIn(0, 100)))
+    }
+
     private fun applyTransport(action: String) {
+        // WH025 PATCH: with a Watch session on the Pi the bar drives
+        // the Pi ONLY — the phone source session is never touched.
+        if (_controlTarget.value == ControlTarget.Pi) {
+            when (action) {
+                "toggle" -> watchTogglePlay()
+                "next" -> watchSeekRel(30.0)
+                "previous" -> watchSeekRel(-30.0)
+                "stop" -> stopLink()
+                else -> Log.w(TAG, "control target=pi: ignore transport '$action'")
+            }
+            return
+        }
         scope.launch(Dispatchers.Default) {
             val result = TransportRemote.apply(appContext, action)
             Log.i(TAG, "transport '$action' -> $result (${TransportRemote.snapshot.value.pkg})")
@@ -691,7 +781,9 @@ class CastPanelState(context: Context) {
             durationMs = snap.durationMs, hasSession = true,
         )
         if (np != _nowPlaying.value) _nowPlaying.value = np
-        if (AudioCaptureState.casting.value) {
+        // WH025 PATCH: never both — while the Pi owns playback, phone
+        // source metadata is not pushed to the Pi.
+        if (AudioCaptureState.casting.value && _controlTarget.value == ControlTarget.Phone) {
             val key = listOf(np.title, np.artist, np.album, np.appPackage, np.isPlaying, TransportRemote.currentArtKey()).joinToString("|")
             if (forceSend || key != lastSentMetadataKey) {
                 lastSentMetadataKey = key
@@ -728,8 +820,14 @@ class CastPanelState(context: Context) {
      * TransportControls via TransportRemote, verified by state re-read.
      * Blocking (~1 s); the API worker thread calls it.
      */
-    fun dispatchTransport(action: String): TransportRemote.Result =
-        TransportRemote.apply(appContext, action)
+    fun dispatchTransport(action: String): TransportRemote.Result {
+        // WH025 PATCH: the loopback API follows the same single target.
+        if (_controlTarget.value == ControlTarget.Pi) {
+            applyTransport(action)
+            return TransportRemote.Result.Applied
+        }
+        return TransportRemote.apply(appContext, action)
+    }
 
     fun reconnectNow() {
         _stored.value?.let { control.start(it.host, it.port, it.token) }

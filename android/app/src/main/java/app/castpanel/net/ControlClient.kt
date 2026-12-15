@@ -49,6 +49,10 @@ class ControlClient(
      *  WH024: idle carries the Pi position/duration for the bookmark. */
     @Volatile var onSessionState: ((state: String, error: String?, title: String?, position: Double, duration: Double) -> Unit)? = null
 
+    /** WH025: Pi watch.status pushes (1 Hz + on-change) for the Pi-routed bar. */
+    @Volatile var onWatchStatus: ((position: Double?, duration: Double, paused: Boolean,
+        speed: Double, sid: Int?, title: String, thumb: String) -> Unit)? = null
+
     /** WH024: Pi asks for a rung re-pick (ABR step/climb, expiry resume). */
     @Volatile var onWatchReresolve: ((rung: String, reason: String, position: Double) -> Unit)? = null
 
@@ -125,6 +129,15 @@ class ControlClient(
                         json.optString("title").ifBlank { null },
                         json.optDouble("position", 0.0),
                         json.optDouble("duration", 0.0),
+                    )
+                    "watch.status" -> onWatchStatus?.invoke(
+                        if (json.isNull("position")) null else json.optDouble("position"),
+                        json.optDouble("duration", 0.0),
+                        json.optBoolean("paused", false),
+                        json.optDouble("speed", 1.0),
+                        if (json.isNull("sid")) null else json.optInt("sid"),
+                        json.optString("title"),
+                        json.optString("thumb"),
                     )
                     "watch.reresolve" -> onWatchReresolve?.invoke(
                         json.optString("rung"),
