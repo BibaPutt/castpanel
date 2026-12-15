@@ -552,10 +552,22 @@ class AudioCaptureService : Service() {
             cleanedUp = true
         }
         running.set(false)
+        // WH025 field fix: audio-lane death (e.g. BlockedDetector firing
+        // on a capture-blocking app like Morphe YouTube) must NEVER tear
+        // down a live video mirror. An explicit RTSP TEARDOWN ends the
+        // whole Pi session (all tracks), so while Lane C is up this lane
+        // exits quietly (socket close); the Pi treats an audio-only
+        // close as lane-local when video is live (muted continues).
+        // Video teardown / the combined stop still ends the session.
+        val videoLive = VideoCaptureState.live.value || VideoCaptureState.casting.value
+        val effectiveNotify = notifyPi && !videoLive
         liveGate.onCleanup()
         AudioCaptureState.live.value = false
         AudioCaptureState.casting.value = false
-        rtspClient?.let { if (notifyPi) it.teardown() else it.teardownQuietly() }
+        rtspClient?.let { if (effectiveNotify) it.teardown() else it.teardownQuietly() }
+        if (notifyPi && videoLive) {
+            Log.i(TAG, "audio lane stopping while video live: quiet RTSP close (video survives on Pi)")
+        }
         rtspClient = null
         captureThread?.interrupt()
         encodeThread?.interrupt()

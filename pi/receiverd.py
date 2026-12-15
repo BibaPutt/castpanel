@@ -2746,6 +2746,27 @@ def end_cast_session(reason, evt=None):
             log("RTSP conn closed (%s); phone will reconnect" % reason)
 
 
+def _lane_only_teardown(conn_tracks):
+    """WH025 field fix (2026-12-15): an AUDIO-only RTSP connection
+    ending (TEARDOWN or TCP close) while the video track is live in
+    the merged session must not kill the mirror. Trigger in the
+    field: the phone's BlockedDetector stops the audio lane ~3 s
+    after a capture-blocking app (Morphe YouTube) plays silence;
+    the lane's TEARDOWN used to end the WHOLE cast ("auto-disconnect
+    after 2 seconds"). Video continues muted; the audio track is
+    dropped from the merge set. Returns True if handled lane-locally."""
+    try:
+        tracks = set(conn_tracks or ())
+        if tracks == {0} and 1 in (STATE.session_tracks or set()):
+            STATE.session_tracks.discard(0)
+            STATE.tracks_looping.discard(0)
+            log("audio lane ended; video session continues (muted)")
+            return True
+    except Exception:
+        pass
+    return False
+
+
 class RtspServer(threading.Thread):
     """Audio-only RTSP publisher endpoint + RTP/UDP receiver (single session)."""
 
@@ -3075,6 +3096,9 @@ class RtspServer(threading.Thread):
                     self._respond(conn, 200, cseq, ["Session: " + session_id])
                 elif method == "TEARDOWN":
                     self._respond(conn, 200, cseq, ["Session: " + session_id])
+                    if _lane_only_teardown(conn_tracks):
+                        owns_cast = False
+                        break
                     end_cast_session("RTSP TEARDOWN", evt=my_evt)
                     owns_cast = False
                     break
@@ -3085,7 +3109,7 @@ class RtspServer(threading.Thread):
         finally:
             if STATE.rtsp_conn is conn:
                 STATE.rtsp_conn = None
-            if owns_cast:
+            if owns_cast and not _lane_only_teardown(conn_tracks):
                 end_cast_session("RTSP TCP closed", evt=my_evt)
             try:
                 rfile.close()
