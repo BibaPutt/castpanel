@@ -184,7 +184,6 @@ fun SettingsScreen(
         // albums itself and plays them as a slideshow when idle.
         SectionTitle("Ambient idle")
         val ambientStatus by state.ambientStatus.collectAsState()
-        val piTempC by state.piTempC.collectAsState()
         val ambientError by state.ambientError.collectAsState()
         var newAlbumLink by remember { mutableStateOf("") }
         var newAlbumName by remember { mutableStateOf("") }
@@ -235,12 +234,12 @@ fun SettingsScreen(
                     if (status.links.size > 1) {
                         Row(
                             modifier = Modifier.fillMaxWidth()
-                                .clickable { state.setAmbientActiveAlbum(null) }
+                                .clickable { state.setAmbientActiveAlbums(emptyList()) }
                                 .padding(vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
-                                text = if (status.activeUrl == null) "\u25cf" else "\u25cb",
+                                text = if (status.activeUrls.isEmpty()) "\u2611" else "\u2610",
                                 style = MaterialTheme.typography.titleLarge,
                                 color = MaterialTheme.colorScheme.primary,
                             )
@@ -252,7 +251,7 @@ fun SettingsScreen(
                                     color = MaterialTheme.colorScheme.onSurface,
                                 )
                                 Text(
-                                    text = "Photos from every album, mixed",
+                                    text = "Photos from every album, shuffled",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -263,12 +262,19 @@ fun SettingsScreen(
                     status.links.forEach { link ->
                         Row(
                             modifier = Modifier.fillMaxWidth()
-                                .clickable { state.setAmbientActiveAlbum(link.url) }
+                                .clickable {
+                                        val sel = if (link.active) {
+                                            status.activeUrls - link.url
+                                        } else {
+                                            status.activeUrls + link.url
+                                        }
+                                        state.setAmbientActiveAlbums(sel)
+                                    }
                                 .padding(vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
-                                text = if (link.active) "\u25cf" else "\u25cb",
+                                text = if (link.active) "\u2611" else "\u2610",
                                 style = MaterialTheme.typography.titleLarge,
                                 color = MaterialTheme.colorScheme.primary,
                             )
@@ -384,11 +390,6 @@ fun SettingsScreen(
                         SimpleDateFormat("d MMM, HH:mm", Locale.US)
                             .format(Date((it * 1000).toLong()))
                     } ?: "Never",
-                )
-                Spacer(Modifier.height(8.dp))
-                StatRow(
-                    label = "Pi temperature",
-                    value = piTempC?.let { "%.1f \u00b0C".format(it) } ?: "\u2014",
                 )
                 if (status.refreshing) {
                     Spacer(Modifier.height(8.dp))

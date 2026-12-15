@@ -24,8 +24,8 @@ data class AmbientLink(
 
 data class AmbientStatus(
     val enabled: Boolean,
-    /** Album selected to play now; null = all albums mixed. */
-    val activeUrl: String?,
+    /** Albums ticked to play now; empty = all albums mixed. */
+    val activeUrls: List<String>,
     val links: List<AmbientLink>,
     val photos: Int,
     val bytes: Long,
@@ -150,6 +150,18 @@ class AmbientClient(
     private fun JSONObject.optStrOrNull(key: String): String? =
         if (isNull(key)) null else optString(key).ifEmpty { null }
 
+    /** "active" is a JSON array of ticked album urls (legacy: string/null). */
+    private fun parseActiveUrls(json: JSONObject): List<String> {
+        val v = json.opt("active") ?: return emptyList()
+        if (v is JSONArray) {
+            return (0 until v.length()).mapNotNull {
+                v.optString(it).ifEmpty { null }
+            }
+        }
+        val s = v.toString()
+        return if (s.isEmpty() || s == "null") emptyList() else listOf(s)
+    }
+
     private fun parseStatus(json: JSONObject): AmbientStatus {
         val links = mutableListOf<AmbientLink>()
         val arr = json.optJSONArray("links") ?: JSONArray()
@@ -168,7 +180,7 @@ class AmbientClient(
         val progress = json.optJSONObject("progress")
         return AmbientStatus(
             enabled = json.optBoolean("enabled"),
-            activeUrl = json.optStrOrNull("active"),
+            activeUrls = parseActiveUrls(json),
             links = links,
             photos = json.optInt("photos"),
             bytes = json.optLong("bytes"),

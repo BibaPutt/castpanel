@@ -44,6 +44,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONArray
 import org.json.JSONObject
 
 sealed interface PairUiState {
@@ -227,11 +228,12 @@ class CastPanelState(context: Context) {
         postAmbientLinks(cur)
     }
 
-    /** Play [url] now on the TV; null = all albums mixed together. */
-    fun setAmbientActiveAlbum(url: String?) =
+    /** Play the ticked albums now on the TV (shuffled when 2+);
+     * empty list = all albums mixed. */
+    fun setAmbientActiveAlbums(urls: List<String>) =
         postAmbient(
             JSONObject().put("action", "set_active")
-                .put("url", url ?: JSONObject.NULL))
+                .put("urls", JSONArray(urls)))
 
     fun refreshAmbientPhotos() =
         postAmbient(JSONObject().put("action", "refresh"))

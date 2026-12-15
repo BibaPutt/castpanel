@@ -160,7 +160,8 @@ class ReceiverState:
         self.ambient_enabled = False
         self.ambient_links = []
         self.ambient_names = {}       # url -> owner-given album name
-        self.ambient_active = None    # url to play now; None = all albums
+        self.ambient_active = []     # urls selected to play; [] = all albums
+        self.ambient_order = None    # shuffled playlist paths this session
         self.ambient_albums = {}      # url -> {title, album_id, error, fetched, total_on_page, items:[{id,file,date_ms}]}
         self.ambient_last_sync = None
         self.ambient_last_error = None
@@ -842,8 +843,13 @@ def _ambient_load_state():
     STATE.ambient_names = ({str(k): str(v) for k, v in names.items()}
                            if isinstance(names, dict) else {})
     active = data.get("active")
-    STATE.ambient_active = (active if isinstance(active, str)
-                            and active in STATE.ambient_links else None)
+    if isinstance(active, str):
+        active = [active] if active else []
+    if not isinstance(active, list):
+        active = []
+    STATE.ambient_active = [u for u in active
+                            if isinstance(u, str)
+                            and u in STATE.ambient_links]
 
 
 def _ambient_save_state():
@@ -1019,11 +1025,11 @@ def _ambient_backdrop_pass_async():
 
 
 def _ambient_play_photos():
-    """Photos for the slideshow: only the selected album when one is
-    active (owner picked 'play this album now'), else every album."""
+    """Photos for the slideshow: only the selected albums when the
+    owner ticked any (checkboxes in the app), else every album."""
     photos = _ambient_photos()
     if STATE.ambient_active:
-        sel = [p for p in photos if p[1]["link"] == STATE.ambient_active]
+        sel = [p for p in photos if p[1]["link"] in STATE.ambient_active]
         if sel:
             return sel
     return photos
@@ -1267,6 +1273,15 @@ def _ambient_try_playlist():
     photos = _ambient_play_photos()
     if not photos:
         return False
+    # 2+ albums selected (or all-mixed): shuffle the play order.
+    # One album selected: keep album order. The shuffled order is
+    # cached so the OSD counter matches the mpv playlist.
+    import random as _random
+    _n_alb = len(STATE.ambient_active) or len(STATE.ambient_links)
+    if _n_alb > 1 and len(photos) > 1:
+        photos = photos[:]
+        _random.shuffle(photos)
+    STATE.ambient_order = [p for p, _m in photos]
     _mpv_cmd("set_property", "pause", False)
     _mpv_cmd("set_property", "speed", 1)
     _set_loop(False)
@@ -1360,18 +1375,27 @@ def _ambient_osd_loop():
         try:
             if STATE.screen != "ambient":
                 last_key = None
+                STATE.ambient_order = None
                 continue
             path = _mpv_get("path")
             meta = _ambient_meta_for_path(path) if path else {}
             weather = _ambient_weather()
             index = total = None
             if path:
-                photos = _ambient_play_photos()
-                total = len(photos)
-                for i, (p, _m) in enumerate(photos):
-                    if p == path or _m.get("orig") == path:
-                        index = i + 1
-                        break
+                order = getattr(STATE, "ambient_order", None)
+                if order:
+                    total = len(order)
+                    if path in order:
+                        index = order.index(path) + 1
+                    elif meta.get("orig") in order:
+                        index = order.index(meta["orig"]) + 1
+                else:
+                    photos = _ambient_play_photos()
+                    total = len(photos)
+                    for i, (p, _m) in enumerate(photos):
+                        if p == path or _m.get("orig") == path:
+                            index = i + 1
+                            break
             key = (path, STATE.pair_code, STATE.paired, weather,
                    meta.get("album"), meta.get("date_ms"), index, total)
             if key == last_key:
@@ -1520,7 +1544,7 @@ def _ambient_status():
         count = sum(1 for _p, m in photos if m["link"] == link)
         links.append({"url": link, "title": alb.get("title"),
                       "name": STATE.ambient_names.get(link),
-                      "active": link == STATE.ambient_active,
+                      "active": link in STATE.ambient_active,
                       "count": count,
                       "totalOnPage": alb.get("total_on_page"),
                       "error": alb.get("error")})
@@ -4324,8 +4348,8 @@ class Handler(BaseHTTPRequestHandler):
             STATE.ambient_links = links[:10]
             STATE.ambient_names = {u: names[u] for u in STATE.ambient_links
                                    if u in names}
-            if STATE.ambient_active not in STATE.ambient_links:
-                STATE.ambient_active = None
+            STATE.ambient_active = [u for u in STATE.ambient_active
+                                    if u in STATE.ambient_links]
             for old in [u for u in STATE.ambient_albums if u not in links]:
                 for it in STATE.ambient_albums[old].get("items", []):
                     try:
@@ -4345,13 +4369,17 @@ class Handler(BaseHTTPRequestHandler):
                     del STATE.ambient_names[url]
                 _ambient_save_state()
         elif action == "set_active":
-            url = data.get("url")
-            if url is not None and url not in STATE.ambient_links:
+            urls = data.get("urls")
+            if urls is None:
+                url = data.get("url")
+                urls = [url] if url else []
+            if not isinstance(urls, list) or any(
+                    u not in STATE.ambient_links for u in urls):
                 self._json(400, {"error": "unknown_album"})
                 return
-            STATE.ambient_active = url or None
-            if url:
-                STATE.ambient_enabled = True  # picking an album plays it
+            STATE.ambient_active = list(urls)
+            if urls:
+                STATE.ambient_enabled = True  # picking albums plays them
             _ambient_save_state()
             if not STATE.casting and not STATE.link_active:
                 to_idle("ambient album selected")
