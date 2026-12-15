@@ -185,6 +185,7 @@ fun SettingsScreen(
         val piTempC by state.piTempC.collectAsState()
         val ambientError by state.ambientError.collectAsState()
         var newAlbumLink by remember { mutableStateOf("") }
+        var newAlbumName by remember { mutableStateOf("") }
         LaunchedEffect(Unit) {
             while (true) {
                 state.refreshAmbient()
@@ -209,47 +210,108 @@ fun SettingsScreen(
             } else if (ambientStatus != null) {
                 val status = ambientStatus!!
                 Spacer(Modifier.height(14.dp))
-                status.links.forEach { link ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
+                // Album-wise: tap an album to play it on the TV now;
+                // "All albums" mixes everything. Active = radio dot.
+                if (status.links.isEmpty()) {
+                    Text(
+                        text = "No albums yet. Give an album a name, paste " +
+                            "its public Google Photos link (Share \u2192 Create " +
+                            "link) \u2014 the Pi downloads the photos itself.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.height(12.dp))
+                } else {
+                    Text(
+                        text = "PLAYING ON TV NOW",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    if (status.links.size > 1) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth()
+                                .clickable { state.setAmbientActiveAlbum(null) }
+                                .padding(vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
                             Text(
-                                text = link.title ?: "Shared album",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurface,
+                                text = if (status.activeUrl == null) "\u25cf" else "\u25cb",
+                                style = MaterialTheme.typography.titleLarge,
+                                color = MaterialTheme.colorScheme.primary,
                             )
+                            Spacer(Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "All albums",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                Text(
+                                    text = "Photos from every album, mixed",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(4.dp))
+                    }
+                    status.links.forEach { link ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth()
+                                .clickable { state.setAmbientActiveAlbum(link.url) }
+                                .padding(vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
                             Text(
-                                text = when {
-                                    link.error != null -> link.error
-                                    link.totalOnPage != null ->
-                                        "${link.count} of ${link.totalOnPage} photos on the Pi"
-                                    else -> "${link.count} photos on the Pi"
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (link.error != null) {
-                                    MaterialTheme.colorScheme.error
-                                } else {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                },
+                                text = if (link.active) "\u25cf" else "\u25cb",
+                                style = MaterialTheme.typography.titleLarge,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = link.name ?: link.title ?: "Shared album",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                Text(
+                                    text = when {
+                                        link.error != null -> link.error
+                                        link.totalOnPage != null ->
+                                            "${link.count} of ${link.totalOnPage} photos on the Pi"
+                                        else -> "${link.count} photos on the Pi"
+                                    } + if (link.active) " \u00b7 Playing now" else "",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (link.error != null) {
+                                        MaterialTheme.colorScheme.error
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                )
+                            }
+                            Text(
+                                text = "Remove",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.error,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable { state.removeAmbientAlbum(link.url) }
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
                             )
                         }
-                        Text(
-                            text = "Remove",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.error,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .clickable {
-                                    state.setAmbientLinks(
-                                        status.links.map { it.url } - link.url)
-                                }
-                                .padding(horizontal = 10.dp, vertical = 8.dp),
-                        )
+                        Spacer(Modifier.height(2.dp))
                     }
-                    Spacer(Modifier.height(8.dp))
+                    Spacer(Modifier.height(10.dp))
                 }
+                OutlinedTextField(
+                    value = newAlbumName,
+                    onValueChange = { newAlbumName = it },
+                    label = { Text("Album name (e.g. Family 2026)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(10.dp))
                 OutlinedTextField(
                     value = newAlbumLink,
                     onValueChange = { newAlbumLink = it },
@@ -264,8 +326,8 @@ fun SettingsScreen(
                     enabled = newAlbumLink.trim().startsWith("http"),
                     modifier = Modifier.fillMaxWidth(),
                     onClick = {
-                        state.setAmbientLinks(
-                            status.links.map { it.url } + newAlbumLink.trim())
+                        state.addAmbientAlbum(newAlbumName, newAlbumLink)
+                        newAlbumName = ""
                         newAlbumLink = ""
                     },
                 )

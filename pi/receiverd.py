@@ -158,6 +158,8 @@ class ReceiverState:
         # WH026 ambient idle state (persisted in AMBIENT_INDEX_PATH)
         self.ambient_enabled = False
         self.ambient_links = []
+        self.ambient_names = {}       # url -> owner-given album name
+        self.ambient_active = None    # url to play now; None = all albums
         self.ambient_albums = {}      # url -> {title, album_id, error, fetched, total_on_page, items:[{id,file,date_ms}]}
         self.ambient_last_sync = None
         self.ambient_last_error = None
@@ -801,11 +803,18 @@ def _ambient_load_state():
     STATE.ambient_albums = albums if isinstance(albums, dict) else {}
     STATE.ambient_last_sync = data.get("last_sync")
     STATE.ambient_last_error = data.get("last_error")
+    names = data.get("names", {})
+    STATE.ambient_names = ({str(k): str(v) for k, v in names.items()}
+                           if isinstance(names, dict) else {})
+    active = data.get("active")
+    STATE.ambient_active = (active if isinstance(active, str)
+                            and active in STATE.ambient_links else None)
 
 
 def _ambient_save_state():
     save_json(AMBIENT_INDEX_PATH, {
         "enabled": STATE.ambient_enabled, "links": STATE.ambient_links,
+        "names": STATE.ambient_names, "active": STATE.ambient_active,
         "albums": STATE.ambient_albums, "last_sync": STATE.ambient_last_sync,
         "last_error": STATE.ambient_last_error})
 
@@ -822,10 +831,22 @@ def _ambient_photos():
             if rel and os.path.isfile(path):
                 out.append((path, {"id": it.get("id"),
                                    "date_ms": it.get("date_ms"),
-                                   "album": alb.get("title") or "",
+                                   "album": (STATE.ambient_names.get(link)
+                                             or alb.get("title") or ""),
                                    "link": link}))
     out.sort(key=lambda x: x[1]["date_ms"] or 0, reverse=True)
     return out
+
+
+def _ambient_play_photos():
+    """Photos for the slideshow: only the selected album when one is
+    active (owner picked 'play this album now'), else every album."""
+    photos = _ambient_photos()
+    if STATE.ambient_active:
+        sel = [p for p in photos if p[1]["link"] == STATE.ambient_active]
+        if sel:
+            return sel
+    return photos
 
 
 def _ambient_download(url, dest):
@@ -981,7 +1002,7 @@ def render_ambient_ass(path, state):
     titles = []
     for link in state.ambient_links:
         alb = state.ambient_albums.get(link) or {}
-        t = (alb.get("title") or "").strip()
+        t = (state.ambient_names.get(link) or alb.get("title") or "").strip()
         if t and t not in titles:
             titles.append(t)
     album_line = " \u00b7 ".join(titles)[:80]
@@ -1027,7 +1048,7 @@ def _ambient_try_playlist():
     from to_idle; False -> caller falls back to the pairing card."""
     if not STATE.ambient_enabled:
         return False
-    photos = _ambient_photos()
+    photos = _ambient_play_photos()
     if not photos:
         return False
     _mpv_cmd("set_property", "pause", False)
@@ -1143,11 +1164,14 @@ def _ambient_status():
         alb = STATE.ambient_albums.get(link) or {}
         count = sum(1 for _p, m in photos if m["link"] == link)
         links.append({"url": link, "title": alb.get("title"),
+                      "name": STATE.ambient_names.get(link),
+                      "active": link == STATE.ambient_active,
                       "count": count,
                       "totalOnPage": alb.get("total_on_page"),
                       "error": alb.get("error")})
     return {
         "enabled": STATE.ambient_enabled,
+        "active": STATE.ambient_active,
         "links": links,
         "photos": len(photos),
         "bytes": sum(os.path.getsize(p) for p, _ in photos),
@@ -3915,10 +3939,26 @@ class Handler(BaseHTTPRequestHandler):
         action = data.get("action")
         if action == "set_links":
             links = []
+            names = {}
             for x in data.get("links") or []:
-                if isinstance(x, str) and x.startswith("http") and x not in links:
-                    links.append(x.strip())
+                # Items are {url, name} objects (owner-named albums);
+                # plain strings still accepted for older clients.
+                if isinstance(x, dict):
+                    u = str(x.get("url") or "").strip()
+                    nm = str(x.get("name") or "").strip()[:60]
+                elif isinstance(x, str):
+                    u, nm = x.strip(), ""
+                else:
+                    continue
+                if u.startswith("http") and u not in links:
+                    links.append(u)
+                    if nm:
+                        names[u] = nm
             STATE.ambient_links = links[:10]
+            STATE.ambient_names = {u: names[u] for u in STATE.ambient_links
+                                   if u in names}
+            if STATE.ambient_active not in STATE.ambient_links:
+                STATE.ambient_active = None
             for old in [u for u in STATE.ambient_albums if u not in links]:
                 for it in STATE.ambient_albums[old].get("items", []):
                     try:
@@ -3928,6 +3968,17 @@ class Handler(BaseHTTPRequestHandler):
                 del STATE.ambient_albums[old]
             _ambient_save_state()
             _ambient_kick("links changed")
+        elif action == "set_active":
+            url = data.get("url")
+            if url is not None and url not in STATE.ambient_links:
+                self._json(400, {"error": "unknown_album"})
+                return
+            STATE.ambient_active = url or None
+            if url:
+                STATE.ambient_enabled = True  # picking an album plays it
+            _ambient_save_state()
+            if not STATE.casting and not STATE.link_active:
+                to_idle("ambient album selected")
         elif action == "set_enabled":
             STATE.ambient_enabled = bool(data.get("enabled"))
             _ambient_save_state()

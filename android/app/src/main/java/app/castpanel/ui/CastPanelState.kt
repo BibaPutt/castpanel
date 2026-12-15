@@ -194,11 +194,34 @@ class CastPanelState(context: Context) {
     fun setAmbientEnabled(on: Boolean) =
         postAmbient(JSONObject().put("action", "set_enabled").put("enabled", on))
 
-    fun setAmbientLinks(links: List<String>) {
+    private fun postAmbientLinks(albums: List<Pair<String, String>>) {
         val arr = org.json.JSONArray()
-        links.forEach { arr.put(it) }
+        albums.forEach { (url, name) ->
+            arr.put(JSONObject().put("url", url).put("name", name))
+        }
         postAmbient(JSONObject().put("action", "set_links").put("links", arr))
     }
+
+    /** Add an album under an owner-given [name] (blank = Google's title). */
+    fun addAmbientAlbum(name: String, url: String) {
+        val cur = _ambientStatus.value?.links.orEmpty()
+            .map { it.url to (it.name ?: "") }
+        if (cur.any { it.first == url.trim() }) return
+        postAmbientLinks(cur + (url.trim() to name.trim()))
+    }
+
+    fun removeAmbientAlbum(url: String) {
+        val cur = _ambientStatus.value?.links.orEmpty()
+            .filter { it.url != url }
+            .map { it.url to (it.name ?: "") }
+        postAmbientLinks(cur)
+    }
+
+    /** Play [url] now on the TV; null = all albums mixed together. */
+    fun setAmbientActiveAlbum(url: String?) =
+        postAmbient(
+            JSONObject().put("action", "set_active")
+                .put("url", url ?: JSONObject.NULL))
 
     fun refreshAmbientPhotos() =
         postAmbient(JSONObject().put("action", "refresh"))

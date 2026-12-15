@@ -11,7 +11,12 @@ import java.util.concurrent.TimeUnit
 
 data class AmbientLink(
     val url: String,
+    /** Owner-given album name (set when adding); null = use [title]. */
+    val name: String?,
+    /** Album title as reported by Google Photos, when known. */
     val title: String?,
+    /** True when this is the album selected to play now on the TV. */
+    val active: Boolean,
     val count: Int,
     val totalOnPage: Int?,
     val error: String?,
@@ -19,6 +24,8 @@ data class AmbientLink(
 
 data class AmbientStatus(
     val enabled: Boolean,
+    /** Album selected to play now; null = all albums mixed. */
+    val activeUrl: String?,
     val links: List<AmbientLink>,
     val photos: Int,
     val bytes: Long,
@@ -31,7 +38,7 @@ data class AmbientStatus(
 
 /**
  * WH026 ambient idle API on receiverd: GET /ambient, POST /ambient
- * {action: set_links|set_enabled|refresh} -> status JSON, plus
+ * {action: set_links|set_active|set_enabled|refresh} -> status JSON, plus
  * piTempC on GET /health. LAN-only, same posture as /pair.
  * Blocking calls — invoke off the main thread.
  */
@@ -88,7 +95,9 @@ class AmbientClient(
             val o = arr.optJSONObject(i) ?: continue
             links += AmbientLink(
                 url = o.optString("url"),
+                name = o.optStrOrNull("name"),
                 title = o.optStrOrNull("title"),
+                active = o.optBoolean("active"),
                 count = o.optInt("count"),
                 totalOnPage = if (o.isNull("totalOnPage")) null else o.optInt("totalOnPage"),
                 error = o.optStrOrNull("error"),
@@ -97,6 +106,7 @@ class AmbientClient(
         val progress = json.optJSONObject("progress")
         return AmbientStatus(
             enabled = json.optBoolean("enabled"),
+            activeUrl = json.optStrOrNull("active"),
             links = links,
             photos = json.optInt("photos"),
             bytes = json.optLong("bytes"),
