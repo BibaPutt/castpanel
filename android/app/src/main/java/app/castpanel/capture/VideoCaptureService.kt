@@ -82,6 +82,7 @@ class VideoCaptureService : Service() {
     @Volatile private var lastPtsUs: Long = -1L
     @Volatile private var lastAgeUs: Long = 0L
     @Volatile private var lastSentWallUs: Long = 0L
+    @Volatile private var lastEncoderRestartMs: Long = 0L
     // Sender pacing (field finding): unpaced 6 Mbps IDR bursts over wlan
     // tail-dropped in the phone TX queue (~45% AU completion at the Pi).
     // Token bucket refilled at 10 Mbps, burst credit 128 KB, slept on the
@@ -275,6 +276,9 @@ class VideoCaptureService : Service() {
     @Synchronized
     private fun restartEncoder(w: Int, h: Int) {
         if (!running.get()) return
+        val restartNowMs = SystemClock.uptimeMillis()
+        if (restartNowMs - lastEncoderRestartMs < 1_500L) return // rotation-flap debounce
+        lastEncoderRestartMs = restartNowMs
         val newSpec = VideoEncoderSpec.specFor(w, h)
         val old = encoder ?: return
         // WH025 field fix 3: pick the new encoder BEFORE stopping the old
@@ -310,16 +314,20 @@ class VideoCaptureService : Service() {
         spec = effectiveSpec
         VideoCaptureState.width.value = effectiveSpec.width
         VideoCaptureState.height.value = effectiveSpec.height
-        // Field fix 4: resize()+setSurface() on the live VirtualDisplay
-        // never produced frames again after an encoder restart (field
-        // 2026-12-16: stall-watchdog restart loop every 8 s, TV frozen
-        // while audio kept playing). Recreate the display exactly like
-        // startPipeline does — that path reliably yields frames.
-        runCatching { virtualDisplay?.release() }
-        virtualDisplay = projection?.createVirtualDisplay(
-            "castpanel-video", effectiveSpec.width, effectiveSpec.height, densityDpi,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, surface, resizeCallback, null,
-        )
+        // Field fix 5: REUSE the single VirtualDisplay — calling
+        // createVirtualDisplay twice on one MediaProjection throws
+        // SecurityException on Android 16 (fix 4 crashed the process
+        // on rotation, field 2026-12-16 01:00). Order: setSurface(new)
+        // FIRST, then resize — resize-then-setSurface (fix <=3) left
+        // the display bound to the released codec's surface and it
+        // never produced frames again (TV frozen, watchdog loop).
+        try {
+            val vd = virtualDisplay ?: throw IllegalStateException("virtual display gone")
+            vd.setSurface(surface)
+            vd.resize(effectiveSpec.width, effectiveSpec.height, densityDpi)
+        } catch (t: Throwable) {
+            Log.e(TAG, "encoder restart: virtual display retarget failed", t)
+        }
         drainThread?.interrupt()
         drainThread = Thread({ drainLoop(enc) }, "castpanel-video-enc").apply {
             isDaemon = true; start()
