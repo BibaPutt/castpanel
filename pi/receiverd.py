@@ -78,6 +78,7 @@ def _ambient_dir():
 AMBIENT_DIR = _ambient_dir()
 AMBIENT_INDEX_PATH = os.path.join(AMBIENT_DIR, "ambient_index.json")
 AMBIENT_ASS_PATH = os.path.join(RUNTIME_DIR, "ambient.ass")
+AMBIENT_WEATHER_CITY = "Nerul"  # local-weather label on the TV overlay
 AMBIENT_MAX_PHOTOS = 300
 AMBIENT_MAX_BYTES = 400 * 1024 * 1024
 AMBIENT_LINK_ERROR = "Make the album link public in Google Photos"
@@ -167,6 +168,8 @@ class ReceiverState:
         self.ambient_progress = {"done": 0, "total": 0}
         self.pi_temp_c = None
         self.pi_temp_at = 0.0
+        self.weather_text = None
+        self.weather_at = 0.0
         self.pi_stats_cache = None    # (wall_time, dict) 1 s cache
         self.pi_cpu_last = None       # (total_jiffies, idle_jiffies)
         self.pi_net_last = None       # (wall_time, rx_bytes, tx_bytes)
@@ -1172,10 +1175,10 @@ def _ambient_kick(reason):
 
 
 def render_ambient_ass(path, state, meta=None, index=None, total=None,
-                       temp_c=None):
+                       weather=None):
     """Structured slideshow overlay (BitChord-clean): pairing-code
     chip top-right while unpaired, per-photo date + album + counter
-    bottom-left, Pi temp bottom-right. Re-rendered by the OSD loop
+    bottom-left, local weather bottom-right. Re-rendered by the OSD loop
     whenever any element changes."""
     def esc(s):
         return (str(s).replace("\\", " ").replace("{", "")
@@ -1186,7 +1189,7 @@ def render_ambient_ass(path, state, meta=None, index=None, total=None,
         digits = " ".join(list(str(state.pair_code)))
         events.append(
             "Dialogue: 0,0:00:00.00,9:59:59.00,Code,,0,0,0,,"
-            "{\\fs17\\1c&HD8B49F&}PAIRING CODE\\N"
+            "{\\pos(1244,28)\\an9\\fs17\\1c&HD8B49F&}PAIRING CODE\\N"
             "{\\fs40\\1c&HFFFFFF&}%s" % esc(digits))
     if meta:
         date = ""
@@ -1205,11 +1208,11 @@ def render_ambient_ass(path, state, meta=None, index=None, total=None,
             text += "{\\fs20\\1c&HBBBBBB&}%s" % sub
         if text:
             events.append(
-                "Dialogue: 0,0:00:00.00,9:59:59.00,Info,,0,0,0,," + text)
-    if temp_c:
+                "Dialogue: 0,0:00:00.00,9:59:59.00,Info,,0,0,0,,{\\pos(48,628)\\an7}" + text)
+    if weather:
         events.append(
-            "Dialogue: 0,0:00:00.00,9:59:59.00,Temp,,0,0,0,,%d\u00b0C Pi"
-            % int(round(temp_c)))
+            "Dialogue: 0,0:00:00.00,9:59:59.00,Temp,,0,0,0,,"
+            "{\\pos(1232,668)\\an9}%s" % esc(weather))
     content = """[Script Info]
 ScriptType: v4.00+
 PlayResX: 1280
@@ -1309,10 +1312,32 @@ def _ambient_meta_for_path(path):
     return {}
 
 
+def _ambient_weather():
+    """Local temperature from wttr.in for AMBIENT_WEATHER_CITY,
+    refreshed hourly and cached on STATE. Returns e.g.
+    '28\u00b0C \u00b7 Nerul', the last good value, or None."""
+    now = time.time()
+    if STATE.weather_text and now - STATE.weather_at < 3600:
+        return STATE.weather_text
+    try:
+        import urllib.request as _ur
+        url = "https://wttr.in/" + AMBIENT_WEATHER_CITY + "?format=j1"
+        req = _ur.Request(url, headers={"User-Agent": "curl/8"})
+        with _ur.urlopen(req, timeout=5) as resp:
+            payload = json.loads(resp.read().decode("utf-8", "replace"))
+        temp = payload["current_condition"][0]["temp_C"]
+        STATE.weather_text = "%s\u00b0C \u00b7 %s" % (
+            int(temp), AMBIENT_WEATHER_CITY)
+        STATE.weather_at = now
+    except Exception:
+        pass
+    return STATE.weather_text
+
+
 def _ambient_osd_loop():
     """While the slideshow is on screen: keep the structured ASS
     overlay current — re-render on photo change, pairing-code
-    rotation, pair-state change, or a whole-degree temp change.
+    rotation, pair-state change, or an hourly weather refresh.
     (The old osd-msg1 plain-text line is gone; ASS carries it.)"""
     last_key = None
     while True:
@@ -1323,8 +1348,7 @@ def _ambient_osd_loop():
                 continue
             path = _mpv_get("path")
             meta = _ambient_meta_for_path(path) if path else {}
-            temp = _pi_temp_c()
-            temp_i = int(round(temp)) if temp else None
+            weather = _ambient_weather()
             index = total = None
             if path:
                 photos = _ambient_play_photos()
@@ -1333,13 +1357,13 @@ def _ambient_osd_loop():
                     if p == path or _m.get("orig") == path:
                         index = i + 1
                         break
-            key = (path, STATE.pair_code, STATE.paired, temp_i,
+            key = (path, STATE.pair_code, STATE.paired, weather,
                    meta.get("album"), meta.get("date_ms"), index, total)
             if key == last_key:
                 continue
             last_key = key
             render_ambient_ass(AMBIENT_ASS_PATH, STATE, meta, index,
-                               total, temp)
+                               total, weather)
             tracks = _mpv_get("track-list") or []
             has_sub = any(isinstance(t, dict) and t.get("type") == "sub"
                           and t.get("selected") for t in tracks)
