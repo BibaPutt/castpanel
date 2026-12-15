@@ -1394,6 +1394,28 @@ def start_link_player(url, audio_url, title, vcodec="", skip_segments=None,
         return False, "link_unplayable"
 
 
+def _send_watch_status():
+    """WH025: Pi->phone watch status push (1 Hz from the watcher +
+    on-change after transport commands). Never raises."""
+    try:
+        sender = STATE.ws_sender
+        if sender is None or not STATE.link_active:
+            return
+        pos = _link_time_pos()
+        sid_v = _mpv_get("sid")
+        sid_n = int(sid_v) if isinstance(sid_v, int) else None
+        sender({"type": "watch.status",
+                "position": round(float(pos), 3) if pos is not None else None,
+                "duration": round(float(STATE.link_duration or 0), 3),
+                "paused": _mpv_get("pause") is True,
+                "speed": float(_mpv_get("speed") or 1),
+                "sid": sid_n,
+                "title": STATE.link_title or "",
+                "thumb": getattr(STATE, "link_thumb_url", "") or ""})
+    except Exception:
+        pass
+
+
 def _link_watcher(gen):
     """WH024 watch monitor: SponsorBlock seeks, position saving, dead-
     stream resume (EOF before the natural end -> phone re-resolves at
@@ -1429,6 +1451,7 @@ def _link_watcher(gen):
     death_at = 0.0
     fill_bps = None  # last measured fill rate (network capability)
     seen_pos = False  # file-gone death only once playback was seen
+    status_tick = 0
     while STATE.session_gen == gen and STATE.link_active:
         pos = _link_time_pos()
         dur = _mpv_get("duration")
@@ -1440,6 +1463,10 @@ def _link_watcher(gen):
         if pos is not None:
             STATE.watch_position = float(pos)
             seen_pos = True
+        # WH025: 1 Hz status push for the Pi-routed transport bar.
+        status_tick += 1
+        if status_tick % 2 == 0:
+            _send_watch_status()
         # Death = explicit EOF flag, or the file vanished entirely
         # (hard demux failure e.g. expired URL: mpv unloads the file
         # and eof-reached becomes unavailable -- NOT a natural end.
@@ -3256,6 +3283,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Sec-WebSocket-Accept", accept)
         self.end_headers()
         self.wfile.flush()
+        self._send_lock = threading.Lock()
         log("ws client connected from", self.client_address)
 
         rfile = self.rfile
@@ -3308,6 +3336,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"type": "status",
                                  "state": "casting" if STATE.casting else "idle",
                                  "name": STATE.name})
+                # WH025: one-shot status sync for the Pi-routed bar.
+                if STATE.link_active:
+                    _send_watch_status()
             elif mtype == "stop":
                 end_cast_session("ws stop")
                 self._send_json({"type": "stopped", "state": "idle"})
@@ -3324,8 +3355,6 @@ class Handler(BaseHTTPRequestHandler):
                     self._send_json({"type": "session.state", "state": "error",
                                      "error": "bad_url"})
                 else:
-                    if STATE.casting:
-                        end_cast_session("link takeover")
                     # WH024: rung/resume fields (older phones omit them).
                     try:
                         resume_pos = float(media.get("resumePos") or 0)
@@ -3335,22 +3364,57 @@ class Handler(BaseHTTPRequestHandler):
                         bitrate_bps = int(media.get("bitrateKbps") or 0) * 1000
                     except (TypeError, ValueError):
                         bitrate_bps = 0
-                    ok, err = start_link_player(url, audio_url, title,
-                                                str(media.get("vcodec", "")),
-                                                media.get("skipSegments"),
-                                                rung=str(media.get("rung", "")),
-                                                bitrate_bps=bitrate_bps,
-                                                start_pos=resume_pos,
-                                                reresolve=bool(media.get("reresolve")))
-                    if ok:
-                        self._send_json({"type": "session.state", "state": "playing",
-                                         "title": STATE.link_title})
-                        log("link session playing: %s" % STATE.link_title)
-                        _stats_cmd(True)
-                    else:
-                        self._send_json({"type": "session.state", "state": "error",
-                                         "error": err})
-                        log("link session failed: %s" % err)
+                    vcodec = str(media.get("vcodec", ""))
+                    skip_segments = media.get("skipSegments")
+                    rung = str(media.get("rung", ""))
+                    reresolve = bool(media.get("reresolve"))
+                    send = self._send_json
+                    gen0 = STATE.session_gen
+
+                    def _start_job():
+                        # WH025: the cold start (yt-dlp + mpv first frame)
+                        # runs OFF the WS loop — queued behind it, a pause
+                        # sent during start landed 94 s late (measured).
+                        # Commands now process immediately; a pause issued
+                        # mid-start sticks (mpv keeps the property across
+                        # loadfile). Ack is gen-guarded: a stop/reresolve
+                        # that bumped session_gen supersedes this ack.
+                        if STATE.session_gen != gen0:
+                            log("link start superseded before it began, dropped")
+                            return
+                        try:
+                            if STATE.casting:
+                                end_cast_session("link takeover")
+                            pre = STATE.session_gen
+                            ok, err = start_link_player(
+                                url, audio_url, title, vcodec, skip_segments,
+                                rung=rung, bitrate_bps=bitrate_bps,
+                                start_pos=resume_pos, reresolve=reresolve)
+                        except Exception as exc:  # never die silently
+                            ok, err = False, "start_exception:%s" % exc
+                            pre = STATE.session_gen
+                        # start_link_player bumps gen exactly once; any
+                        # further advance means we were superseded.
+                        if STATE.session_gen != pre + 1:
+                            log("link start superseded (gen), ack dropped")
+                            return
+                        try:
+                            if ok:
+                                send({"type": "session.state", "state": "playing",
+                                      "title": STATE.link_title})
+                                log("link session playing: %s" % STATE.link_title)
+                                _stats_cmd(True)
+                                _send_watch_status()
+                            else:
+                                send({"type": "session.state", "state": "error",
+                                      "error": err})
+                                log("link session failed: %s" % err)
+                        except Exception:
+                            pass
+
+                    threading.Thread(target=_start_job, daemon=True,
+                                       name="link-start").start()
+                    log("link session start queued (async)")
             elif mtype == "session.stop":
                 stop_link_player()
                 self._send_json({"type": "session.state", "state": "idle"})
@@ -3362,20 +3426,55 @@ class Handler(BaseHTTPRequestHandler):
                     self._send_json({"type": "session.state", "state": "idle"})
                 elif action == "seek":
                     try:
-                        _mpv_cmd("seek", float(msg.get("position") or 0), "absolute")
+                        _mpv_cmd("seek", float(msg.get("position") or 0), "absolute+exact")
                     except (TypeError, ValueError):
                         pass
+                    _send_watch_status()
+                elif action == "seek_rel":
+                    # WH025: ±10 s skip from the Pi-routed bar.
+                    try:
+                        _mpv_cmd("seek", float(msg.get("delta") or 0), "relative")
+                    except (TypeError, ValueError):
+                        pass
+                    _send_watch_status()
+                elif action == "speed":
+                    try:
+                        _mpv_cmd("set_property", "speed", float(msg.get("speed") or 1))
+                    except (TypeError, ValueError):
+                        pass
+                    time.sleep(0.05)
+                    _send_watch_status()
                 elif action == "volume":
                     try:
-                        _mpv_cmd("add", "volume", float(msg.get("delta") or 5))
+                        if msg.get("value") is not None:
+                            _mpv_cmd("set_property", "volume", float(msg.get("value")))
+                        else:
+                            _mpv_cmd("add", "volume", float(msg.get("delta") or 5))
                     except (TypeError, ValueError):
                         pass
+                elif action == "sid":
+                    # WH025 captions toggle: sid int, or off/-1/None.
+                    sid_v = msg.get("sid")
+                    try:
+                        _mpv_cmd("set_property", "sid",
+                                 "no" if sid_v in (None, "off", -1, False) else int(sid_v))
+                    except (TypeError, ValueError):
+                        pass
+                    time.sleep(0.05)
+                    _send_watch_status()
+                elif action == "sub_add":
+                    sub_url = str(msg.get("url", ""))
+                    if sub_url.startswith(("http://", "https://")):
+                        _mpv_cmd("sub-add", sub_url, "auto")
+                        time.sleep(0.05)
+                        _send_watch_status()
                 elif action in ("pause", "play", "resume"):
                     mpv_ipc(MPV_IPC_PATH,
                             ["set_property", "pause", action == "pause"])
                     self._send_json({"type": "session.state",
                                      "state": "paused" if action == "pause" else "playing",
                                      "title": STATE.link_title})
+                    _send_watch_status()
                 else:
                     self._send_json({"type": "error", "error": "unknown_command"})
             elif mtype == "cast_state":
@@ -3449,8 +3548,15 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"type": "error", "error": "unknown_type"})
 
     def _send_json(self, payload):
-        self.wfile.write(ws_frame(json.dumps(payload).encode("utf-8"), opcode=1))
-        self.wfile.flush()
+        # WH025: also called from the link watcher thread (status pushes)
+        # and the async session-start job — serialize frame writes so
+        # concurrent pushes never interleave bytes on the wire.
+        lock = getattr(self, "_send_lock", None)
+        if lock is None:
+            lock = self._send_lock = threading.Lock()
+        with lock:
+            self.wfile.write(ws_frame(json.dumps(payload).encode("utf-8"), opcode=1))
+            self.wfile.flush()
 
 
 def _stats_loop():
