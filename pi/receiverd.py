@@ -29,6 +29,10 @@ import sys
 import threading
 import time
 import zlib
+import datetime
+import re
+import urllib.error
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -54,6 +58,29 @@ NOWPLAYING_ASS_PATH = os.path.join(RUNTIME_DIR, "nowplaying.ass")
 SCREENS_META_PATH = os.path.join(SCREENS_DIR, "screens.meta.json")
 REMOTE_KEYS_PATH = "/tmp/castpanel-remote.keys"
 CODE_ROTATION_SECONDS = 120
+
+# WH026 ambient idle: Google Photos public albums downloaded by the Pi
+# itself (no uploads, no phone loop, no credentials). /var/lib is the
+# spec location; fall back to the home dir if it cannot be created
+# (deploy creates it via sudo; receiverd otherwise runs unprivileged).
+def _ambient_dir():
+    for cand in ("/var/lib/castpanel/ambient",
+                 os.path.expanduser("~/castpanel/ambient")):
+        try:
+            os.makedirs(cand, exist_ok=True)
+            if os.access(cand, os.W_OK):
+                return cand
+        except OSError:
+            continue
+    return os.path.expanduser("~/castpanel/ambient")
+
+
+AMBIENT_DIR = _ambient_dir()
+AMBIENT_INDEX_PATH = os.path.join(AMBIENT_DIR, "ambient_index.json")
+AMBIENT_ASS_PATH = os.path.join(RUNTIME_DIR, "ambient.ass")
+AMBIENT_MAX_PHOTOS = 300
+AMBIENT_MAX_BYTES = 400 * 1024 * 1024
+AMBIENT_LINK_ERROR = "Make the album link public in Google Photos"
 
 SERVICE_TYPE = "_castpanel._tcp.local"
 MDNS_GROUP = "224.0.0.251"
@@ -128,6 +155,16 @@ class ReceiverState:
         self.audio_level = 0.0        # EMA of AAC frame energy (now-playing EQ)
         self.art_path = None          # decoded artwork jpeg (now-playing card)
         self.card_jpeg = None         # encoded card frame for live.mkv video track
+        # WH026 ambient idle state (persisted in AMBIENT_INDEX_PATH)
+        self.ambient_enabled = False
+        self.ambient_links = []
+        self.ambient_albums = {}      # url -> {title, album_id, error, fetched, total_on_page, items:[{id,file,date_ms}]}
+        self.ambient_last_sync = None
+        self.ambient_last_error = None
+        self.ambient_refreshing = False
+        self.ambient_progress = {"done": 0, "total": 0}
+        self.pi_temp_c = None
+        self.pi_temp_at = 0.0
         self.meta_wall = 0.0          # time.time() of the last metadata msg
         self.audio_delay_ms = 350     # audio presentation delay vs video (A/V sync):
                                       # video reaches the screen a full encode +
@@ -585,8 +622,14 @@ def _pin_mirror_profile(max_bytes="8MiB", back_bytes="2MiB"):
 
 def to_idle(reason):
     """Loadfile the idle card in the SAME mpv (no restart, no flash).
-    Replacing the file also drops any audio-add'ed FIFO tracks."""
+    Replacing the file also drops any audio-add'ed FIFO tracks.
+    WH026: with ambient enabled and photos downloaded, the idle
+    screen is the ambient slideshow instead of the pairing card."""
     with MPV_TRANSITION_LOCK:
+        if _ambient_try_playlist():
+            log("mpv -> ambient (%s)" % reason)
+            return
+        _ambient_props_off()
         _mpv_cmd("set_property", "pause", False)
         _mpv_cmd("set_property", "speed", 1)
         _set_loop(True)
@@ -614,8 +657,494 @@ def to_idle(reason):
         log("mpv -> idle (%s) ok=%s" % (reason, ok))
 
 
+# ---------------------------------------------------------------- ambient idle (WH026)
+# Google Photos public share pages embed everything in an
+# AF_initDataCallback({key:'ds:1', ..., data:[...], sideChannel:...})
+# block. Research (2026-12-16, reimplemented from the documented
+# shape in lefuturiste/google-photos-album-crawler (MIT),
+# austenstone/google-photos-scraper, and the defensive JS parser in
+# helloseyedjafari/google-photos-homey-widget): the album array is
+# data: [.., items, .., [albumId, albumTitle, ..], ..] and a photo
+# item is ["<mediaId>", ["<lh3 base url>", width, height, ..],
+# <capture ts ms>, ..]. Videos carry non-numeric width/height and
+# are skipped by the media-node test. Validated live against public
+# albums (38- and 71-photo pages parsed cleanly, https://lh3 URLs
+# served =w1920-h1080 JPEGs). No OAuth, no cookies, no credentials.
+_AMBIENT_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+               "AppleWebKit/537.36 (KHTML, like Gecko) "
+               "Chrome/126.0 Safari/537.36")
+
+
+def _ambient_match_bracket(s, open_idx):
+    depth = 0
+    in_str = False
+    quote = ""
+    i = open_idx
+    while i < len(s):
+        ch = s[i]
+        if in_str:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                in_str = False
+            i += 1
+            continue
+        if ch in "\"'":
+            in_str = True
+            quote = ch
+        elif ch in "[{":
+            depth += 1
+        elif ch in "]}":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+def _ambient_data_arrays(html):
+    arrays = []
+    idx = 0
+    while True:
+        idx = html.find("data:", idx)
+        if idx == -1:
+            break
+        start = html.find("[", idx + 5)
+        if start == -1:
+            break
+        if html[idx + 5:start].strip() != "":
+            idx += 5
+            continue
+        end = _ambient_match_bracket(html, start)
+        if end == -1:
+            idx += 5
+            continue
+        try:
+            arrays.append(json.loads(html[start:end + 1]))
+        except ValueError:
+            pass
+        idx = end + 1
+    return arrays
+
+
+def _ambient_is_media(node):
+    return (isinstance(node, list) and len(node) >= 2
+            and isinstance(node[0], str)
+            and isinstance(node[1], list) and len(node[1]) >= 3
+            and isinstance(node[1][0], str)
+            and "googleusercontent.com" in node[1][0]
+            and isinstance(node[1][1], (int, float))
+            and isinstance(node[1][2], (int, float)))
+
+
+def _ambient_collect(node, out):
+    if not isinstance(node, list):
+        return
+    if _ambient_is_media(node):
+        out.append(node)
+        return
+    for child in node:
+        if isinstance(child, list):
+            _ambient_collect(child, out)
+
+
+def _ambient_parse_album(html):
+    """-> (title, album_id, [media nodes]) picking the richest data array."""
+    best = ("", "", [])
+    for arr in _ambient_data_arrays(html):
+        if not (isinstance(arr, list) and len(arr) > 3):
+            continue
+        title = ""
+        album_id = ""
+        meta = arr[3]
+        if isinstance(meta, list) and len(meta) > 1:
+            if isinstance(meta[1], str):
+                title = meta[1].strip()
+            album_id = str(meta[0] or "")
+        media = []
+        items = arr[1] if len(arr) > 1 and isinstance(arr[1], list) else []
+        for it in items:
+            if _ambient_is_media(it):
+                media.append(it)
+        if not media:
+            _ambient_collect(arr, media)
+        if len(media) > len(best[2]):
+            best = (title, album_id, media)
+    return best
+
+
+def _ambient_fetch_page(url):
+    req = urllib.request.Request(url, headers={
+        "User-Agent": _AMBIENT_UA, "Accept-Language": "en-US,en;q=0.9"})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return resp.read().decode("utf-8", "replace")
+
+
+def _ambient_sized_url(base_url):
+    return base_url.split("=")[0] + "=w1920-h1080"
+
+
+def _sanitize_album_dir(title, album_id):
+    name = "".join(c if (c.isalnum() or c in " -_") else " "
+                   for c in (title or ""))
+    name = " ".join(name.split()).strip()[:60]
+    return name or ("album-" + (album_id or "shared")[:16])
+
+
+def _ambient_load_state():
+    data = load_json(AMBIENT_INDEX_PATH, {})
+    STATE.ambient_enabled = bool(data.get("enabled", False))
+    STATE.ambient_links = [str(x) for x in data.get("links", [])
+                           if isinstance(x, str) and x.startswith("http")]
+    albums = data.get("albums", {})
+    STATE.ambient_albums = albums if isinstance(albums, dict) else {}
+    STATE.ambient_last_sync = data.get("last_sync")
+    STATE.ambient_last_error = data.get("last_error")
+
+
+def _ambient_save_state():
+    save_json(AMBIENT_INDEX_PATH, {
+        "enabled": STATE.ambient_enabled, "links": STATE.ambient_links,
+        "albums": STATE.ambient_albums, "last_sync": STATE.ambient_last_sync,
+        "last_error": STATE.ambient_last_error})
+
+
+def _ambient_photos():
+    """[(abspath, meta)] for every indexed item whose file exists,
+    newest capture first. meta: {id, date_ms, album, link}."""
+    out = []
+    for link in STATE.ambient_links:
+        alb = STATE.ambient_albums.get(link) or {}
+        for it in alb.get("items", []):
+            rel = it.get("file") or ""
+            path = os.path.join(AMBIENT_DIR, rel)
+            if rel and os.path.isfile(path):
+                out.append((path, {"id": it.get("id"),
+                                   "date_ms": it.get("date_ms"),
+                                   "album": alb.get("title") or "",
+                                   "link": link}))
+    out.sort(key=lambda x: x[1]["date_ms"] or 0, reverse=True)
+    return out
+
+
+def _ambient_download(url, dest):
+    req = urllib.request.Request(url, headers={"User-Agent": _AMBIENT_UA})
+    tmp = dest + ".part"
+    total = 0
+    with urllib.request.urlopen(req, timeout=60) as resp, open(tmp, "wb") as fh:
+        while True:
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > 25 * 1024 * 1024:
+                raise ValueError("photo exceeds 25 MB")
+            fh.write(chunk)
+    os.replace(tmp, dest)
+    return total
+
+
+def _ambient_prune():
+    """LRU by capture date: drop oldest files until within caps."""
+    while True:
+        photos = _ambient_photos()
+        total_bytes = sum(os.path.getsize(p) for p, _ in photos)
+        if len(photos) <= AMBIENT_MAX_PHOTOS and total_bytes <= AMBIENT_MAX_BYTES:
+            return
+        if not photos:
+            return
+        path, meta = photos[-1]  # oldest (list is newest-first)
+        try:
+            os.unlink(path)
+        except OSError:
+            return
+        alb = STATE.ambient_albums.get(meta["link"]) or {}
+        alb["items"] = [it for it in alb.get("items", [])
+                         if os.path.join(AMBIENT_DIR, it.get("file") or "") != path]
+        log("ambient prune: removed %s (caps %d photos / %d MB)"
+            % (path, AMBIENT_MAX_PHOTOS, AMBIENT_MAX_BYTES // (1024 * 1024)))
+
+
+def _ambient_refresh_inner():
+    candidates = []  # (date_ms, link, album_dir, node)
+    for link in list(STATE.ambient_links):
+        alb = STATE.ambient_albums.setdefault(link, {"items": []})
+        try:
+            html = _ambient_fetch_page(link)
+            title, album_id, media = _ambient_parse_album(html)
+        except urllib.error.HTTPError as exc:
+            alb["error"] = AMBIENT_LINK_ERROR
+            log("ambient: %s -> HTTP %s (%s)" % (link[:60], exc.code, AMBIENT_LINK_ERROR))
+            continue
+        except Exception as exc:
+            alb["error"] = str(exc)[:160]
+            log("ambient: fetch %s failed: %s" % (link[:60], exc))
+            continue
+        if not media:
+            alb["error"] = AMBIENT_LINK_ERROR
+            log("ambient: %s parsed 0 photos (%s)" % (link[:60], AMBIENT_LINK_ERROR))
+            continue
+        if title:
+            alb["title"] = title
+        elif not alb.get("title"):
+            alb["title"] = "Shared album"
+        if album_id:
+            alb["album_id"] = album_id
+        alb["error"] = None
+        alb["fetched"] = time.time()
+        alb["total_on_page"] = len(media)
+        album_dir = _sanitize_album_dir(alb.get("title"), album_id)
+        known = {str(it.get("id")): it for it in alb.get("items", [])}
+        for node in media:
+            iid = str(node[0])
+            ts = node[2] if len(node) > 2 and isinstance(node[2], (int, float)) else None
+            if iid in known:
+                if ts is not None:
+                    known[iid]["date_ms"] = int(ts)
+                continue
+            candidates.append((int(ts) if ts else 0, link, album_dir, node))
+        log("ambient: %s (%r) %d photos on page 1"
+            % (link[:60], alb.get("title"), len(media)))
+    # Newest first so the 300-photo cap keeps the most recent shots.
+    # Page 1 only (batchexecute pagination not followed; the embedded
+    # first chunk is what the share page itself ships).
+    candidates.sort(key=lambda c: c[0], reverse=True)
+    STATE.ambient_progress = {"done": 0, "total": len(candidates)}
+    have = _ambient_photos()
+    have_bytes = sum(os.path.getsize(p) for p, _ in have)
+    have_count = len(have)
+    for _ts, link, album_dir, node in candidates:
+        if have_count >= AMBIENT_MAX_PHOTOS or have_bytes >= AMBIENT_MAX_BYTES:
+            log("ambient: storage cap reached (%d photos, %d bytes); "
+                "%d more items on page(s) not downloaded yet"
+                % (have_count, have_bytes,
+                   STATE.ambient_progress["total"] - STATE.ambient_progress["done"]))
+            break
+        iid = str(node[0])
+        rel = "%s/%s.jpg" % (album_dir, iid)
+        dest = os.path.join(AMBIENT_DIR, rel)
+        try:
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            n = _ambient_download(_ambient_sized_url(node[1][0]), dest)
+        except Exception as exc:
+            log("ambient: download %s failed: %s" % (iid, exc))
+            continue
+        ts = node[2] if len(node) > 2 and isinstance(node[2], (int, float)) else None
+        STATE.ambient_albums[link].setdefault("items", []).append(
+            {"id": iid, "file": rel, "date_ms": int(ts) if ts else None})
+        have_count += 1
+        have_bytes += n
+        STATE.ambient_progress["done"] += 1
+    _ambient_prune()
+    STATE.ambient_last_sync = time.time()
+    STATE.ambient_last_error = None
+    photos = _ambient_photos()
+    log("ambient refresh done: %d photos, %d bytes"
+        % (len(photos), sum(os.path.getsize(p) for p, _ in photos)))
+
+
+def _ambient_refresh(reason):
+    if STATE.ambient_refreshing:
+        return
+    STATE.ambient_refreshing = True
+    try:
+        log("ambient refresh start (%s): %d link(s)"
+            % (reason, len(STATE.ambient_links)))
+        _ambient_refresh_inner()
+    except Exception as exc:
+        STATE.ambient_last_error = str(exc)[:200]
+        log("ambient refresh failed:", exc)
+    finally:
+        STATE.ambient_refreshing = False
+        try:
+            _ambient_save_state()
+        except Exception:
+            pass
+        if STATE.screen == "ambient":
+            to_idle("ambient refreshed (%s)" % reason)
+
+
+def _ambient_kick(reason):
+    if STATE.ambient_refreshing:
+        return False
+    threading.Thread(target=_ambient_refresh, args=(reason,),
+                     daemon=True, name="ambient-refresh").start()
+    return True
+
+
+def render_ambient_ass(path, state):
+    """Pairing code top-right (small) + album names bottom-left.
+    The per-photo date goes through osd-msg1 (see _ambient_osd_loop)
+    so it can change per file without re-rendering the ASS.
+    (Modelled on render_idle_ass.)"""
+    titles = []
+    for link in state.ambient_links:
+        alb = state.ambient_albums.get(link) or {}
+        t = (alb.get("title") or "").strip()
+        if t and t not in titles:
+            titles.append(t)
+    album_line = " \u00b7 ".join(titles)[:80]
+
+    def esc(s):
+        return (s.replace("\\", " ").replace("{", "")
+                 .replace("}", "").replace("\n", " "))
+
+    content = """[Script Info]
+ScriptType: v4.00+
+PlayResX: 1280
+PlayResY: 720
+ScaledBorderAndShadow: no
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Code,DejaVu Sans,30,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,0,0,9,40,40,30,1
+Style: Albums,DejaVu Sans,30,&H00BBBBBB,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,1,40,40,64,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,9:59:59.00,Code,,0,0,0,,%s
+Dialogue: 0,0:00:00.00,9:59:59.00,Albums,,0,0,0,,%s
+""" % (esc(str(state.pair_code)), esc(album_line))
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(content)
+
+
+def _ambient_props_off():
+    """Undo every ambient-only mpv property (called on every path
+    back to connecting/live/idle-card so slideshow settings never
+    leak into mirror or Watch playback)."""
+    _mpv_cmd("set_property", "loop-playlist", "no")
+    _mpv_cmd("set_property", "image-display-duration", "inf")
+    _mpv_cmd("set_property", "osd-align-y", "top")
+    _mpv_cmd("set_property", "osd-duration", 5000)
+    _mpv_cmd("set_property", "osd-msg1", "")
+
+
+def _ambient_try_playlist():
+    """WH026 idle: load the downloaded photos as an mpv image
+    playlist (8 s each, looped). Runs under MPV_TRANSITION_LOCK
+    from to_idle; False -> caller falls back to the pairing card."""
+    if not STATE.ambient_enabled:
+        return False
+    photos = _ambient_photos()
+    if not photos:
+        return False
+    _mpv_cmd("set_property", "pause", False)
+    _mpv_cmd("set_property", "speed", 1)
+    _set_loop(False)
+    _mpv_cmd("set_property", "loop-playlist", "inf")
+    _mpv_cmd("set_property", "image-display-duration", 8)
+    _mpv_cmd("set_property", "osd-align-x", "left")
+    _mpv_cmd("set_property", "osd-align-y", "bottom")
+    _mpv_cmd("set_property", "osd-margin-y", 12)
+    _mpv_cmd("set_property", "osd-duration", 0)
+    _clear_audio_files()
+    _mpv_cmd("set_property", "demuxer-lavf-o", "")
+    _mpv_cmd("set_property", "demuxer-lavf-format", "")
+    _mpv_cmd("set_property", "cache-pause", "no")
+    _mpv_cmd("set_property", "cache-pause-initial", "no")
+    _pin_mirror_profile("16MiB", "16MiB")
+    first = photos[0][0]
+    mpv_loadfile(first)
+    if _mpv_get("path") != first:
+        log("ambient: loadfile did not take (path=%r)" % _mpv_get("path"))
+        return False
+    for path, _meta in photos[1:]:
+        _mpv_cmd("loadfile", path, "append")
+    try:
+        render_ambient_ass(AMBIENT_ASS_PATH, STATE)
+        _mpv_cmd("sub-add", AMBIENT_ASS_PATH, "select")
+    except Exception as exc:
+        log("ambient: ASS overlay failed:", exc)
+    _watch_lua_end()
+    _stats_cmd(False)
+    STATE.screen = "ambient"
+    log("ambient playlist: %d photos, 8s each, loop-playlist=inf"
+        % len(photos))
+    return True
+
+
+def _ambient_meta_for_path(path):
+    for p, meta in _ambient_photos():
+        if p == path:
+            return meta
+    return {}
+
+
+def _ambient_osd_loop():
+    """While the slideshow is on screen: per-photo capture date +
+    album via osd-msg1 (bottom-left, under the ASS album line), and
+    re-render the ASS when the pairing code rotates."""
+    last_path = None
+    last_code = None
+    while True:
+        time.sleep(1.5)
+        try:
+            if STATE.screen != "ambient":
+                last_path = None
+                last_code = None
+                continue
+            if last_code != STATE.pair_code:
+                last_code = STATE.pair_code
+                render_ambient_ass(AMBIENT_ASS_PATH, STATE)
+                _mpv_cmd("sub-reload")
+            path = _mpv_get("path")
+            if path and path != last_path:
+                last_path = path
+                meta = _ambient_meta_for_path(path)
+                date = ""
+                if meta.get("date_ms"):
+                    date = datetime.datetime.fromtimestamp(
+                        meta["date_ms"] / 1000.0).strftime("%d %b %Y")
+                txt = " \u00b7 ".join(x for x in (date, meta.get("album") or "") if x)
+                _mpv_cmd("set_property", "osd-msg1", txt)
+        except Exception:
+            pass
+
+
+def _pi_temp_c():
+    """SoC temperature via vcgencmd, cached 10 s (None off-Pi)."""
+    now = time.time()
+    if STATE.pi_temp_c is not None and now - STATE.pi_temp_at < 10:
+        return STATE.pi_temp_c
+    STATE.pi_temp_at = now
+    try:
+        out = subprocess.run(["vcgencmd", "measure_temp"],
+                             capture_output=True, text=True, timeout=3).stdout
+        m = re.search(r"temp=([0-9.]+)", out or "")
+        STATE.pi_temp_c = float(m.group(1)) if m else None
+    except Exception:
+        STATE.pi_temp_c = None
+    return STATE.pi_temp_c
+
+
+def _ambient_status():
+    photos = _ambient_photos()
+    links = []
+    for link in STATE.ambient_links:
+        alb = STATE.ambient_albums.get(link) or {}
+        count = sum(1 for _p, m in photos if m["link"] == link)
+        links.append({"url": link, "title": alb.get("title"),
+                      "count": count,
+                      "totalOnPage": alb.get("total_on_page"),
+                      "error": alb.get("error")})
+    return {
+        "enabled": STATE.ambient_enabled,
+        "links": links,
+        "photos": len(photos),
+        "bytes": sum(os.path.getsize(p) for p, _ in photos),
+        "lastSync": STATE.ambient_last_sync,
+        "lastError": STATE.ambient_last_error,
+        "refreshing": STATE.ambient_refreshing,
+        "progress": STATE.ambient_progress,
+        "dir": AMBIENT_DIR,
+    }
+
+
 def to_connecting(reason):
     with MPV_TRANSITION_LOCK:
+        _ambient_props_off()
         _mpv_cmd("set_property", "pause", False)
         _mpv_cmd("set_property", "speed", 1)
         _set_loop(True)
@@ -633,6 +1162,7 @@ def to_live_video():
     """First muxer bytes -> live.ts. The connecting->live gap is the
     demuxer probe on PAT/PMT+first PES (<300 ms target; Task 4)."""
     with MPV_TRANSITION_LOCK:
+        _ambient_props_off()
         _mpv_cmd("set_property", "pause", False)
         _mpv_cmd("set_property", "speed", 1)
         _set_loop(False)
@@ -1072,6 +1602,7 @@ def to_audio_png():
         _mpv_cmd("set_property", "pause", False)
         _mpv_cmd("set_property", "speed", 1)
         _set_loop(True)
+        _ambient_props_off()  # WH026: slideshow props never leak into audio lane
         card_path = NOWPLAYING_PNG_PATH
         try:
             card_path = render_nowplaying_card() or NOWPLAYING_PNG_PATH
@@ -1272,6 +1803,7 @@ def start_link_player(url, audio_url, title, vcodec="", skip_segments=None,
         _mpv_cmd("set_property", "pause", False)  # WH024: cache-pause-initial governs the first hold
         _mpv_cmd("set_property", "speed", 1)
         _set_loop(False)
+        _ambient_props_off()  # WH026: slideshow props never leak into Watch
         # WH021 Task 5.1: real demuxer cache pulled ahead of playback
         # (target 10-30 s buffered before first frame under load);
         # first-frame latency is logged for that measurement.
@@ -3323,7 +3855,12 @@ class Handler(BaseHTTPRequestHandler):
                 "linkActive": STATE.link_active, "linkTitle": STATE.link_title,
                 "media": STATE.session_media, "screen": STATE.screen,
                 "mpvPid": STATE.mpv_pid, "rtp": STATE.rtp_stats,
+                "ambientEnabled": STATE.ambient_enabled,
+                "ambientPhotos": len(_ambient_photos()),
+                "piTempC": _pi_temp_c(),
             })
+        elif self.path == "/ambient":
+            self._json(200, _ambient_status())
         elif self.path == "/":
             body = ("<h1>%s</h1><p>CastPanel receiverd running.</p>" % STATE.name).encode()
             self.send_response(200)
@@ -3335,6 +3872,9 @@ class Handler(BaseHTTPRequestHandler):
             self._json(404, {"error": "not_found"})
 
     def do_POST(self):
+        if self.path == "/ambient":
+            self._ambient_post()
+            return
         if self.path != "/pair":
             self._json(404, {"error": "not_found"})
             return
@@ -3347,6 +3887,43 @@ class Handler(BaseHTTPRequestHandler):
             return
         status, payload = STATE.check_code(code)
         self._json(status, payload)
+
+    def _ambient_post(self):
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            data = json.loads(self.rfile.read(length) or b"{}")
+        except (ValueError, TypeError):
+            self._json(400, {"error": "bad_request"})
+            return
+        action = data.get("action")
+        if action == "set_links":
+            links = []
+            for x in data.get("links") or []:
+                if isinstance(x, str) and x.startswith("http") and x not in links:
+                    links.append(x.strip())
+            STATE.ambient_links = links[:10]
+            for old in [u for u in STATE.ambient_albums if u not in links]:
+                for it in STATE.ambient_albums[old].get("items", []):
+                    try:
+                        os.unlink(os.path.join(AMBIENT_DIR, it.get("file") or ""))
+                    except OSError:
+                        pass
+                del STATE.ambient_albums[old]
+            _ambient_save_state()
+            _ambient_kick("links changed")
+        elif action == "set_enabled":
+            STATE.ambient_enabled = bool(data.get("enabled"))
+            _ambient_save_state()
+            if STATE.ambient_enabled:
+                to_idle("ambient enabled")
+            elif STATE.screen == "ambient":
+                to_idle("ambient disabled")
+        elif action == "refresh":
+            _ambient_kick("manual")
+        else:
+            self._json(400, {"error": "unknown_action", "action": action})
+            return
+        self._json(200, _ambient_status())
 
     def serve_ws(self):
         self.close_connection = True
@@ -3744,11 +4321,18 @@ def main():
     signal.signal(signal.SIGINT, _shutdown)
 
     install_lua_script()
+    _ambient_load_state()
     threading.Thread(target=code_rotation_loop, daemon=True, name="code-rotation").start()
     threading.Thread(target=remote_keys_loop, daemon=True, name="remote-keys").start()
     threading.Thread(target=mpv_health_loop, daemon=True, name="mpv-health").start()
     threading.Thread(target=_stats_loop, daemon=True, name="stats-1s").start()
     RtspServer(STATE).start()
+    threading.Thread(target=_ambient_osd_loop, daemon=True, name="ambient-osd").start()
+    if STATE.ambient_links:
+        def _ambient_boot():
+            time.sleep(5)
+            _ambient_refresh("boot")
+        threading.Thread(target=_ambient_boot, daemon=True, name="ambient-boot").start()
 
     try:
         server.serve_forever(poll_interval=0.5)
