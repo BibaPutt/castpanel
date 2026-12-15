@@ -1232,6 +1232,8 @@ def _pi_stats():
                 if name.strip() in ("lo", ""):
                     continue
                 f = rest.split()
+                if len(f) < 9:  # /proc/net/dev header lines have no ':'
+                    continue
                 rx += int(f[0])
                 tx += int(f[8])
         out["netRxBytes"], out["netTxBytes"] = rx, tx
