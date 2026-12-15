@@ -81,7 +81,6 @@ class VideoCaptureService : Service() {
     @Volatile private var firstWallUs: Long = 0L
     @Volatile private var lastPtsUs: Long = -1L
     @Volatile private var lastAgeUs: Long = 0L
-    @Volatile private var lastSentWallUs: Long = 0L
     @Volatile private var lastEncoderRestartMs: Long = 0L
     @Volatile private var lastNudgeMs: Long = 0L
     @Volatile private var stallNudges: Int = 0
@@ -326,7 +325,6 @@ class VideoCaptureService : Service() {
         firstPtsUs = -1L
         lastPtsUs = -1L
         lastAgeUs = 0L
-        lastSentWallUs = 0L
         paceCreditBytes = PACE_BURST_BYTES
         paceLastNs = System.nanoTime()
         lastSyncReqMs = 0L
@@ -658,19 +656,13 @@ class VideoCaptureService : Service() {
                 Log.w(TAG, "encoder lag ${ageUs / 1000}ms >500ms: sync frame requested, all AUs still sent")
             }
         }
-        // Field fix 4: the MTK c2 encoder ignores max-fps-to-encoder
-        // (field: ~47 AU/s emitted at a 30 fps spec, Pi flooded). Pace
-        // here: never send non-IDR AUs closer than one frame interval.
-        val specNow = spec
-        if (specNow != null && !hasIdrEarly) {
-            val intervalUs = 1_000_000L / specNow.fps
-            if (wallUs - lastSentWallUs < intervalUs) {
-                VideoCaptureState.droppedFrames.value = VideoCaptureState.droppedFrames.value + 1
-                return
-            }
-        }
+        // Field fix 7: NO sender-side pacing drops. Dropping encoded
+        // P-frame AUs mid-GOP breaks the reference chain (later
+        // P-frames predict from frames the TV never received) —
+        // field: pixelation/smearing worse than the unfixed encoder
+        // flood. Encoder output stands as-is; mpv absorbs any excess
+        // by dropping whole decoded frames (looked better on TV).
         val pub = publisher ?: return
-        lastSentWallUs = wallUs
         // In-band SPS/PPS before every IDR (PLAN §6.2.4) when not already there.
         val hasIdr = nals.any { (it.firstOrNull()?.toInt()?.and(0x1F)) == 5 }
         // NOTE (field finding 2026-12-14): do NOT skip duplicate frames
