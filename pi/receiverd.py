@@ -123,6 +123,8 @@ class ReceiverState:
         self.session_media = "a"
         self.session_tracks = set()   # RTSP track ids in the live session
         self.tracks_looping = set()   # tracks with a running RTP loop
+        self.session_started_at = 0.0  # time.time() of begin_rtsp_session
+        self.writer_synthetic = False  # live writer is audio-card synthetic
         self.audio_level = 0.0        # EMA of AAC frame energy (now-playing EQ)
         self.art_path = None          # decoded artwork jpeg (now-playing card)
         self.card_jpeg = None         # encoded card frame for live.mkv video track
@@ -2477,11 +2479,22 @@ def begin_rtsp_session(tracks, stop_evt):
     STATE.live_queue = queue.Queue(maxsize=4096)
     STATE.live_started = False
     STATE.card_pushed_key = None
+    STATE.session_started_at = time.time()
+    STATE.writer_synthetic = 1 not in tracks
     if 1 in tracks:
         threading.Thread(target=_live_writer,
                          args=(gen, stop_evt, True, 0 in tracks),
                          daemon=True, name="live-ts").start()
-        to_connecting("RTSP PLAY media=%s" % STATE.session_media)
+        # Async like audio: to_connecting takes MPV_TRANSITION_LOCK +
+        # IPC retries while mpv may be mid-transition for the other
+        # lane; synchronous here stalled the sibling lane PLAY ~9 s
+        # (field 2026-12-15 23:19: video RTP bound after the audio
+        # watchdog had already killed the session).
+        def _video_start(gen=gen):
+            if STATE.session_gen == gen:
+                to_connecting("RTSP PLAY media=%s" % STATE.session_media)
+        threading.Thread(target=_video_start, daemon=True,
+                         name="video-start").start()
     elif 0 in tracks:
         threading.Thread(target=_live_writer,
                          args=(gen, stop_evt, True, True, True),
@@ -2854,7 +2867,7 @@ class RtspServer(threading.Thread):
             try:
                 data, _addr = udp_sock.recvfrom(65535)
             except socket.timeout:
-                if not stop_evt.is_set() and time.time() - last > 10:
+                if not stop_evt.is_set() and time.time() - max(last, STATE.last_frame_ts or 0.0) > 10:
                     log("video RTP timeout (no packets for 10s); ending cast session")
                     end_cast_session("video RTP timeout", evt=stop_evt)
                     return
@@ -2894,8 +2907,9 @@ class RtspServer(threading.Thread):
                 data, _addr = udp_sock.recvfrom(4096)
             except socket.timeout:
                 if not stop_evt.is_set() and time.time() - last > 4:
-                    if STATE.video_active:
-                        log("audio RTP timeout (4s); merged session: video continues")
+                    if (STATE.video_active or 1 in STATE.session_tracks
+                            or (time.time() - getattr(STATE, "session_started_at", 0.0)) < 12.0):
+                        log("audio RTP timeout (4s); merged/young session: video continues")
                         return
                     log("RTP timeout (no packets for 4s); ending cast session")
                     end_cast_session("RTP timeout", evt=stop_evt)
@@ -3001,8 +3015,9 @@ class RtspServer(threading.Thread):
                         self._respond(conn, 503, cseq, ["Session: %s" % session_id])
                         continue
                     if (STATE.casting and STATE.rtsp_owner == addr[0]
-                            and 1 in STATE.session_tracks
-                            and (time.time() - STATE.last_frame_ts) < 3.0):
+                            and (1 in STATE.session_tracks
+                                 or (time.time() - getattr(STATE, "session_started_at", 0.0)) < 10.0
+                                 or (time.time() - STATE.last_frame_ts) < 3.0)):
                         # Same owner adding its audio track to the live
                         # video session: keep the session (PLAY merges).
                         log("RTSP SETUP merge (same owner, live TS session kept): %s" % (addr,))
@@ -3020,10 +3035,18 @@ class RtspServer(threading.Thread):
                 elif method == "PLAY":
                     tracks = set(conn_tracks) or {0}
                     spawn_tracks = tracks
+                    video_join = False
+                    takeover = False
                     with CAST_LOCK:
+                        # Either lane may PLAY first (field 2026-12-15
+                        # 23:19: audio-first made video PLAY reset the
+                        # session and delayed its RTP bind past the
+                        # audio watchdog). Merge whenever the same
+                        # owner has a live session and this track is
+                        # not already looping.
                         merged = (STATE.casting and STATE.rtsp_owner == addr[0]
                                   and STATE.rtp_stop_evt is not None
-                                  and 1 in STATE.session_tracks
+                                  and bool(STATE.session_tracks)
                                   and not (tracks & STATE.tracks_looping))
                         if merged:
                             # Audio track joins the live video session: same
@@ -3033,6 +3056,18 @@ class RtspServer(threading.Thread):
                             STATE.tracks_looping |= tracks
                             my_evt = STATE.rtp_stop_evt
                             owns_cast = True
+                            if 1 in tracks:
+                                STATE.video_active = True
+                            if 1 in tracks and getattr(STATE, "writer_synthetic", False):
+                                # Video joins an audio-first session:
+                                # replace the synthetic-card writer with
+                                # the real A/V writer (gen bump winds the
+                                # old one down; the same queue keeps
+                                # draining; first AU loadfiles live.ts).
+                                video_join = True
+                                STATE.session_gen += 1
+                                STATE.live_started = False
+                                STATE.writer_synthetic = False
                             log("RTSP PLAY merge: tracks %s joined live session"
                                 % sorted(tracks))
                         else:
@@ -3048,16 +3083,19 @@ class RtspServer(threading.Thread):
                             STATE.session_media = conn_media
                             STATE.audio_frames = 0
                             STATE.video_frames = 0
+                            STATE.live_started = False
                             STATE.rtp_stats = {"vPackets": 0, "vLost": 0,
                                                "vGapEvents": 0, "vDroppedAu": 0,
                                                "aPackets": 0, "aLost": 0,
                                                "vIdr": 0, "pushMs": 0}
+                            if STATE.rtp_stop_evt is not None:
+                                STATE.rtp_stop_evt.set()  # stop orphan loops
+                            takeover = True
                             STATE.session_tracks = set(tracks)
                             STATE.tracks_looping = set(tracks)
                             my_evt = threading.Event()
                             STATE.rtp_stop_evt = my_evt
                             owns_cast = True
-                            begin_rtsp_session(tracks, my_evt)
                             if 1 in tracks:
                                 STATE.video_active = True
                     for track_id in sorted(spawn_tracks):
@@ -3089,6 +3127,21 @@ class RtspServer(threading.Thread):
                                              daemon=True, name="rtp-%d" % track_id).start()
                     self._respond(conn, 200, cseq,
                                   ["Session: " + session_id, "Range: npt=0.000-"])
+                    # Session begin AFTER the loops are bound and the
+                    # phone unblocked (begin is fast: writer spawn +
+                    # async mpv transition). Gen/evt-guarded so a
+                    # superseded PLAY cannot clobber a newer session.
+                    with CAST_LOCK:
+                        if STATE.rtp_stop_evt is my_evt and owns_cast:
+                            if takeover:
+                                begin_rtsp_session(tracks, my_evt)
+                            elif video_join:
+                                threading.Thread(
+                                    target=_live_writer,
+                                    args=(STATE.session_gen, my_evt, True, True, False),
+                                    daemon=True, name="live-ts").start()
+                                log("video track joined audio session: live.ts writer (gen=%d)"
+                                    % STATE.session_gen)
                     log("RTSP PLAY: media=%s tracks=%s, RTP on %d/%d (one mpv, IPC transitions)"
                         % (conn_media, sorted(tracks),
                            self.state.rtp_port, self.state.rtp_port + 2))
