@@ -13,7 +13,7 @@ internal data class VideoEncoderSpec(
     val fps: Int = DEFAULT_FPS,
     val bitrateBps: Int = DEFAULT_BITRATE_BPS,
     val maxBitrateBps: Int = MAX_BITRATE_BPS,
-    val iFrameIntervalSec: Int = 1,
+    val iFrameIntervalSec: Int = 2, // WH025: IDR every 2 s
     /** Baseline (1): no B-frames — the Pi 3B+ hardware decoder envelope. */
     val profile: Int = PROFILE_BASELINE,
     val level: Int = LEVEL_41,

@@ -431,6 +431,17 @@ class CastPanelState(context: Context) {
         ContextCompat.startForegroundService(appContext, intent)
         control.sendJson(WsProtocol.castState("casting", "C", 6_000_000))
         Log.i(TAG, "video cast requested -> ${stored.host}:$RTSP_PORT")
+        // WH025 honest framing: a screen cast whose video track never
+        // reaches the Pi must fail loudly, not masquerade as casting.
+        scope.launch {
+            delay(10_000)
+            if (VideoCaptureState.casting.value && !VideoCaptureState.live.value &&
+                VideoCaptureState.error.value == null) {
+                VideoCaptureState.error.value =
+                    "Video didn't start on the TV within 10s \u2014 check the screen-capture prompt and try again."
+                Log.w(TAG, "video cast: Pi never confirmed LIVE within 10s")
+            }
+        }
     }
 
     fun stopCast() {

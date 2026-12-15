@@ -561,6 +561,26 @@ def _stats_cmd(on):
     _mpv_cmd("script-binding", "castpanel-stats-on" if on else "castpanel-stats-off")
 
 
+def _pin_mirror_profile(max_bytes="8MiB", back_bytes="2MiB"):
+    # WH025 mirror lane: low-latency profile, NEVER the Watch window.
+    # One mpv: set_property persists across loadfiles, so EVERY mirror
+    # entry pins the full list (a Watch session's cache=yes / secs=60 /
+    # 150MiB otherwise leaks into the next mirror — measured holding
+    # into idle after WH025 measure). cache=no + readahead 0 + small
+    # demuxer caps bound the jitter buffer; the FIFO writer paces
+    # realtime so occupancy stays near-empty. Watch flags pinned in
+    # start_link_player are untouched by this (no WH024 change).
+    _mpv_cmd("set_property", "cache", "no")
+    _mpv_cmd("set_property", "cache-secs", "40")
+    _mpv_cmd("set_property", "cache-pause", "no")
+    _mpv_cmd("set_property", "cache-pause-initial", "no")
+    _mpv_cmd("set_property", "cache-pause-wait", "0")
+    _mpv_cmd("set_property", "cache-on-disk", "no")
+    _mpv_cmd("set_property", "demuxer-readahead-secs", "0")
+    _mpv_cmd("set_property", "demuxer-max-bytes", max_bytes)
+    _mpv_cmd("set_property", "demuxer-max-back-bytes", back_bytes)
+
+
 def to_idle(reason):
     """Loadfile the idle card in the SAME mpv (no restart, no flash).
     Replacing the file also drops any audio-add'ed FIFO tracks."""
@@ -585,6 +605,7 @@ def to_idle(reason):
         # WH024: never let watch-mode cache props leak into transitions.
         _mpv_cmd("set_property", "cache-pause", "no")
         _mpv_cmd("set_property", "cache-pause-initial", "no")
+        _pin_mirror_profile("16MiB", "16MiB")
         _watch_lua_end()
         _stats_cmd(False)
         STATE.screen = "idle"
@@ -599,8 +620,7 @@ def to_connecting(reason):
         _clear_audio_files()
         _mpv_cmd("set_property", "demuxer-lavf-o", "")
         _mpv_cmd("set_property", "demuxer-lavf-format", "")
-        _mpv_cmd("set_property", "cache-pause", "no")
-        _mpv_cmd("set_property", "cache-pause-initial", "no")
+        _pin_mirror_profile("16MiB", "16MiB")
         ok = mpv_loadfile(CONNECTING_MP4_PATH)
         STATE.screen = "connecting"
         log("mpv -> connecting (%s) ok=%s" % (reason, ok))
@@ -618,14 +638,8 @@ def to_live_video():
         _mpv_cmd("set_property", "demuxer-lavf-o",
                  "probesize=32768,analyzeduration=100000")
         _clear_audio_files()
-        _mpv_cmd("set_property", "cache", "no")
-        _mpv_cmd("set_property", "cache-pause", "no")
-        _mpv_cmd("set_property", "cache-secs", "40")
-        _mpv_cmd("set_property", "demuxer-readahead-secs", "0")
-        # WH024: restore the mirror caps after any watch session.
-        _mpv_cmd("set_property", "cache-pause-initial", "no")
-        _mpv_cmd("set_property", "demuxer-max-bytes", "16MiB")
-        _mpv_cmd("set_property", "demuxer-max-back-bytes", "16MiB")
+        # WH025: full mirror pin (Watch props never leak into mirror).
+        _pin_mirror_profile("8MiB", "2MiB")
         ok = mpv_loadfile(LIVE_TS_FIFO)
         _stats_cmd(False)
         STATE.screen = "playing"
@@ -1071,19 +1085,12 @@ def to_audio_png():
         # cache-secs=3600000 on the long-lived mpv -> playback
         # never starts on the FIFO (tracks=[] forever, black TV),
         # while bare mpv CLI on the same pipe plays instantly.
-        _mpv_cmd("set_property", "cache", "no")
-        _mpv_cmd("set_property", "cache-pause", "no")
-        _mpv_cmd("set_property", "cache-pause-initial", "no")
-        _mpv_cmd("set_property", "cache-secs", "40")
-        _mpv_cmd("set_property", "demuxer-readahead-secs", "0")
         # demuxer-max-bytes=0 MEANS ZERO on this mpv build: packet
-        # queues strangle -> instant EOF, tracks=[], black TV
-        # (self-test 2026-12-15: 0 dead, 16MiB plays instantly).
-        # 16MiB proven field values (audio start + continuity).
-        # Smaller caps (2MiB tried 2026-12-15) starved the mpv
-        # start gate: 1-2 min to first audio — reverted.
-        _mpv_cmd("set_property", "demuxer-max-bytes", "16777216")
-        _mpv_cmd("set_property", "demuxer-max-back-bytes", "16777216")
+        # queues strangle -> instant EOF, tracks=[], black TV.
+        # 16MiB proven field values (audio start + continuity);
+        # 2MiB starved the audio start gate 2026-12-15 — keep 16MiB
+        # on THIS lane (card video is 1 fps; audio continuity wins).
+        _pin_mirror_profile("16777216", "16777216")
         # MPEG-TS transport (the screen-cast path, field-proven
         # instant start in mpv): tiny probe + lavf mpegts. The
         # Matroska/V_MJPEG experiment never started reliably in

@@ -98,6 +98,8 @@ class VideoCaptureService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     @Volatile private var idrRequested = false
+    /** WH025: true while dropping late AUs awaiting the next IDR. */
+    @Volatile private var dropUntilIdr = false
 
     /** WH022: invoked via ControlClient when the Pi reports RTP loss;
      * the encoder loop turns this into a sync-frame request at the
@@ -310,6 +312,9 @@ class VideoCaptureService : Service() {
                 setInteger(MediaFormat.KEY_FRAME_RATE, s.fps)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, s.iFrameIntervalSec)
                 setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                // WH025: encoder latency hint ("latency" key, API 31+;
+                // literal so older stubs compile, ignored where unsupported).
+                runCatching { setInteger("latency", 1) }
                 // scrcpy SurfaceEncoder patterns (Apache-2.0; see
                 // third_party/NOTICE.md): KEY_FRAME_RATE does not throttle
                 // surface-input emission (per-vsync ~60/s on qcom) — the
@@ -499,19 +504,15 @@ class VideoCaptureService : Service() {
     }
 
     private fun handleAu(nals: List<ByteArray>, presentationTimeUs: Long, raw: ByteArray) {
-        // WH021 (§6.2.12/§9 + owner rule): NEVER drop encoded frames.
-        // Dropping a P-frame corrupts every frame referencing it (the
-        // pixelation on scene changes), and frame-skip-to-catch-up is
-        // forbidden — lag is fixed by link/encoder, never by dropping
-        // AUs. The manual "<33 ms since last send" gate and the 400 ms
-        // lag-drop are removed (§6.2.12). The encoder owns pacing
+        // WH021 → WH025 mirror rule: the encoder owns pacing
         // (max-fps-to-encoder + repeat-previous-frame-after 33 ms emits
         // a steady s.fps AU/s; the Pi TS muxer presents by real PTS).
-        // If the encoder itself falls >500 ms behind realtime
-        // (offset-free age check kept from V10: encoder pts may be
-        // boot-monotonic OR frame-count based per codec), request a
-        // sync frame — whole-GOP recovery per §9 — and still send
-        // every AU (no drops; droppedFrames stays an honest zero).
+        // WH025 backlog rule (mirror lane only, supersedes WH021's
+        // never-drop): if this path falls >200 ms behind realtime,
+        // DROP late AUs (counted in droppedFrames) until the next IDR
+        // instead of queueing — unbounded send-everything was the
+        // growing glass-to-glass lag. The encoder thread never blocks.
+        // The >500 ms sync-request below remains as a backstop.
         // RTP PTS uses the common wall clock (elapsedRealtime) shared
         // with the audio track (§6.2.14, one clock for A/V offset):
         // codec pts origins differ per codec and raced ~2x wall on
@@ -522,6 +523,24 @@ class VideoCaptureService : Service() {
             firstWallUs = wallUs
         }
         val ageUs = (wallUs - firstWallUs) - (presentationTimeUs - firstPtsUs)
+        val hasIdrEarly = nals.any { (it.firstOrNull()?.toInt()?.and(0x1F)) == 5 }
+        // WH025 drop-on-lag: bounded latency beats late frames.
+        if (dropUntilIdr && !hasIdrEarly) {
+            VideoCaptureState.droppedFrames.value = VideoCaptureState.droppedFrames.value + 1
+            return
+        }
+        if (dropUntilIdr) dropUntilIdr = false
+        if (ageUs > 200_000L && !hasIdrEarly) {
+            dropUntilIdr = true
+            VideoCaptureState.droppedFrames.value = VideoCaptureState.droppedFrames.value + 1
+            runCatching {
+                encoder?.setParameters(android.os.Bundle().apply {
+                    putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+                })
+            }
+            Log.w(TAG, "encoder lag ${ageUs / 1000}ms >200ms: dropping AUs until IDR (WH025)")
+            return
+        }
         if (idrRequested) {
             idrRequested = false
             runCatching {
