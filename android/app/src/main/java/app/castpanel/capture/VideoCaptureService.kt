@@ -81,6 +81,7 @@ class VideoCaptureService : Service() {
     @Volatile private var firstWallUs: Long = 0L
     @Volatile private var lastPtsUs: Long = -1L
     @Volatile private var lastAgeUs: Long = 0L
+    @Volatile private var lastSentWallUs: Long = 0L
     // Sender pacing (field finding): unpaced 6 Mbps IDR bursts over wlan
     // tail-dropped in the phone TX queue (~45% AU completion at the Pi).
     // Token bucket refilled at 10 Mbps, burst credit 128 KB, slept on the
@@ -296,6 +297,7 @@ class VideoCaptureService : Service() {
         firstPtsUs = -1L
         lastPtsUs = -1L
         lastAgeUs = 0L
+        lastSentWallUs = 0L
         paceCreditBytes = PACE_BURST_BYTES
         paceLastNs = System.nanoTime()
         lastSyncReqMs = 0L
@@ -308,8 +310,16 @@ class VideoCaptureService : Service() {
         spec = effectiveSpec
         VideoCaptureState.width.value = effectiveSpec.width
         VideoCaptureState.height.value = effectiveSpec.height
-        virtualDisplay?.resize(effectiveSpec.width, effectiveSpec.height, densityDpi)
-        virtualDisplay?.setSurface(surface)
+        // Field fix 4: resize()+setSurface() on the live VirtualDisplay
+        // never produced frames again after an encoder restart (field
+        // 2026-12-16: stall-watchdog restart loop every 8 s, TV frozen
+        // while audio kept playing). Recreate the display exactly like
+        // startPipeline does — that path reliably yields frames.
+        runCatching { virtualDisplay?.release() }
+        virtualDisplay = projection?.createVirtualDisplay(
+            "castpanel-video", effectiveSpec.width, effectiveSpec.height, densityDpi,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, surface, resizeCallback, null,
+        )
         drainThread?.interrupt()
         drainThread = Thread({ drainLoop(enc) }, "castpanel-video-enc").apply {
             isDaemon = true; start()
@@ -604,7 +614,19 @@ class VideoCaptureService : Service() {
                 Log.w(TAG, "encoder lag ${ageUs / 1000}ms >500ms: sync frame requested, all AUs still sent")
             }
         }
+        // Field fix 4: the MTK c2 encoder ignores max-fps-to-encoder
+        // (field: ~47 AU/s emitted at a 30 fps spec, Pi flooded). Pace
+        // here: never send non-IDR AUs closer than one frame interval.
+        val specNow = spec
+        if (specNow != null && !hasIdrEarly) {
+            val intervalUs = 1_000_000L / specNow.fps
+            if (wallUs - lastSentWallUs < intervalUs) {
+                VideoCaptureState.droppedFrames.value = VideoCaptureState.droppedFrames.value + 1
+                return
+            }
+        }
         val pub = publisher ?: return
+        lastSentWallUs = wallUs
         // In-band SPS/PPS before every IDR (PLAN §6.2.4) when not already there.
         val hasIdr = nals.any { (it.firstOrNull()?.toInt()?.and(0x1F)) == 5 }
         // NOTE (field finding 2026-12-14): do NOT skip duplicate frames
