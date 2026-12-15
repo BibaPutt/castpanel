@@ -235,6 +235,12 @@ class CastPanelState(context: Context) {
             JSONObject().put("action", "set_active")
                 .put("urls", JSONArray(urls)))
 
+    /** Smart face-detection auto-rotation of sideways ambient photos. */
+    fun setAmbientSmartRotate(enabled: Boolean) =
+        postAmbient(
+            JSONObject().put("action", "set_smart_rotate")
+                .put("enabled", enabled))
+
     fun refreshAmbientPhotos() =
         postAmbient(JSONObject().put("action", "refresh"))
 

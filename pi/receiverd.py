@@ -161,6 +161,7 @@ class ReceiverState:
         self.ambient_links = []
         self.ambient_names = {}       # url -> owner-given album name
         self.ambient_active = []     # urls selected to play; [] = all albums
+        self.ambient_smart_rotate = False  # face-detection auto-rotate
         self.ambient_order = None    # shuffled playlist paths this session
         self.ambient_albums = {}      # url -> {title, album_id, error, fetched, total_on_page, items:[{id,file,date_ms}]}
         self.ambient_last_sync = None
@@ -850,12 +851,14 @@ def _ambient_load_state():
     STATE.ambient_active = [u for u in active
                             if isinstance(u, str)
                             and u in STATE.ambient_links]
+    STATE.ambient_smart_rotate = bool(data.get("smart_rotate"))
 
 
 def _ambient_save_state():
     save_json(AMBIENT_INDEX_PATH, {
         "enabled": STATE.ambient_enabled, "links": STATE.ambient_links,
         "names": STATE.ambient_names, "active": STATE.ambient_active,
+        "smart_rotate": STATE.ambient_smart_rotate,
         "albums": STATE.ambient_albums, "last_sync": STATE.ambient_last_sync,
         "last_error": STATE.ambient_last_error})
 
@@ -906,36 +909,105 @@ def _img_dims(path):
         return None
 
 
-def _ambient_fix_rotation(path, node_w, node_h, manual_dir=None):
-    """Auto-rotate sideways photos: Google's sized derivatives carry
-    no EXIF orientation, so a photo stored landscape with a portrait
-    display size (or vice versa) arrives sideways. When the decoded
-    pixel orientation disagrees with the album node's own w/h,
-    transpose the pixels to the node's orientation. Returns True
-    when the file was rotated."""
-    if manual_dir in (1, 2):
-        # Owner-audited sideways photo (item["rot_fix"]): here the
-        # pixels and the node dims AGREE (both landscape), so only
-        # the eyeball-verified direction stored on the item fixes
-        # it. Applied once; the caller sets rot_applied so a later
-        # pass never rotates it back.
-        direction = manual_dir
-        dims = _img_dims(path) or (0, 0)
+SMARTROT_SOURCE = r"""
+import sys
+import cv2
+
+
+def _score(gray, cascade):
+    faces = cascade.detectMultiScale(gray, scaleFactor=1.1,
+                                     minNeighbors=4, minSize=(40, 40))
+    if len(faces) == 0:
+        return 0.0
+    area = float(gray.shape[0] * gray.shape[1]) or 1.0
+    return max(float(w) * float(h) for _x, _y, w, h in faces) / area
+
+
+def main():
+    img = cv2.imread(sys.argv[1])
+    if img is None:
+        print(0)
+        return
+    h, w = img.shape[:2]
+    scale = min(1.0, 640.0 / max(h, w))
+    if scale < 1.0:
+        img = cv2.resize(img, (int(w * scale), int(h * scale)))
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    cascade = cv2.CascadeClassifier(
+        cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+    if cascade.empty():
+        print(0)
+        return
+    s0 = _score(gray, cascade)
+    s_cw = _score(cv2.rotate(gray, cv2.ROTATE_90_CLOCKWISE), cascade)
+    s_ccw = _score(cv2.rotate(gray, cv2.ROTATE_90_COUNTERCLOCKWISE),
+                   cascade)
+    if s_cw >= 0.03 and s_cw > 2.0 * s0 and s_cw >= s_ccw:
+        print(1)
+    elif s_ccw >= 0.03 and s_ccw > 2.0 * s0:
+        print(2)
     else:
-        try:
-            nw, nh = int(node_w or 0), int(node_h or 0)
-        except (TypeError, ValueError):
-            return False
-        if not nw or not nh or nw == nh:
-            return False
-        dims = _img_dims(path)
-        if not dims or dims[0] == dims[1]:
-            return False
-        if (dims[0] > dims[1]) == (nw > nh):
-            return False
-        # Landscape file, portrait node: rotate CW.
-        # Portrait file, landscape node: rotate CCW.
-        direction = 1 if dims[0] > dims[1] else 2
+        print(0)
+
+
+main()
+"""
+
+
+def _ambient_smartrot_path():
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "smartrot.py")
+
+
+def _ambient_smart_available():
+    """True when the python3.11+cv2 face-detection helper can run.
+    Probed once and cached on STATE for the process lifetime."""
+    cached = getattr(STATE, "_smartrot_available", None)
+    if cached is not None:
+        return cached
+    ok = False
+    try:
+        helper = _ambient_smartrot_path()
+        with open(helper, "w") as fh:
+            fh.write(SMARTROT_SOURCE)
+        probe = subprocess.run(
+            ["python3.11", "-c", "import cv2; print(cv2.__version__)"],
+            capture_output=True, text=True, timeout=30)
+        ok = probe.returncode == 0
+    except Exception as exc:
+        log("ambient: smart-rotate probe failed:", exc)
+    STATE._smartrot_available = ok
+    log("ambient: smart-rotate face detection %s"
+        % ("available" if ok else "UNAVAILABLE (python3.11+cv2 missing)"))
+    return ok
+
+
+def _ambient_smart_detect(path):
+    """Face-direction test: 1 = needs 90 CW, 2 = needs 90 CCW,
+    0 = upright or no confident face. None when helper unavailable."""
+    if not _ambient_smart_available():
+        return None
+    try:
+        proc = subprocess.run(
+            ["python3.11", _ambient_smartrot_path(), path],
+            capture_output=True, text=True, timeout=60)
+        out = (proc.stdout or "").strip().splitlines()
+        direction = int(out[-1]) if out else 0
+        return direction if direction in (1, 2) else 0
+    except Exception as exc:
+        log("ambient: smart-rotate detect failed:", exc)
+        return None
+
+
+def _ambient_fix_rotation(path, node_w=None, node_h=None):
+    """Smart auto-rotate (owner toggle): Google's sized derivatives
+    carry no EXIF orientation, so sideways photos are detected by
+    finding which 90-degree orientation makes a face upright."""
+    if not STATE.ambient_smart_rotate:
+        return False
+    direction = _ambient_smart_detect(path)
+    if direction not in (1, 2):
+        return False
     tmp = path + ".rot.tmp.jpg"
     if _ffmpeg("-i", path, "-vf", "transpose=dir=%d" % direction,
                "-q:v", "3", "-frames:v", "1", tmp):
@@ -944,11 +1016,10 @@ def _ambient_fix_rotation(path, node_w, node_h, manual_dir=None):
             os.unlink(_ambient_backdrop_path(path))
         except OSError:
             pass
-        log("ambient: auto-rotated %s (file %dx%d vs node %dx%d)"
-            % (os.path.basename(path), dims[0], dims[1], nw, nh))
+        log("ambient: smart-rotated %s dir=%d" % (os.path.basename(path),
+                                                  direction))
         return True
     return False
-
 
 def _ambient_ensure_backdrop(path):
     """Generate the blur-fill 1920x1080 TV frame for one photo: the
@@ -994,14 +1065,14 @@ def _ambient_backdrop_pass():
                 if rel and path not in seen and os.path.isfile(path):
                     seen.add(path)
                     targets.append((path, it))
-        made = fixed = 0
+        made = fixed = scanned = 0
         for path, it in targets:
-            manual = None if it.get("rot_applied") else it.get("rot_fix")
-            if _ambient_fix_rotation(path, it.get("w"), it.get("h"),
-                                     manual):
-                fixed += 1
-                if manual:
-                    it["rot_applied"] = True
+            if (STATE.ambient_smart_rotate and not it.get("rot_checked")
+                    and _ambient_smart_available()):
+                if _ambient_fix_rotation(path, it.get("w"), it.get("h")):
+                    fixed += 1
+                it["rot_checked"] = True
+                scanned += 1
             if _ambient_ensure_backdrop(path):
                 made += 1
                 if made % 25 == 0:
@@ -1009,7 +1080,7 @@ def _ambient_backdrop_pass():
                         % (made, len(targets)))
         log("ambient backdrop pass done: %d generated, %d rotated "
             "(%d photos)" % (made, fixed, len(targets)))
-        if fixed:
+        if fixed or scanned:
             _ambient_save_state()
         if STATE.screen == "ambient":
             to_idle("ambient backdrops ready")
@@ -1151,10 +1222,13 @@ def _ambient_refresh_inner():
         nh = node[1][2] if isinstance(node[1], list) and len(node[1]) > 2 else None
         _ambient_fix_rotation(dest, nw, nh)
         _ambient_ensure_backdrop(dest)
-        STATE.ambient_albums[link].setdefault("items", []).append(
-            {"id": iid, "file": rel, "date_ms": int(ts) if ts else None,
-             "w": nw if isinstance(nw, int) else None,
-             "h": nh if isinstance(nh, int) else None})
+        _item = {"id": iid, "file": rel,
+                 "date_ms": int(ts) if ts else None,
+                 "w": nw if isinstance(nw, int) else None,
+                 "h": nh if isinstance(nh, int) else None}
+        if STATE.ambient_smart_rotate and _ambient_smart_available():
+            _item["rot_checked"] = True
+        STATE.ambient_albums[link].setdefault("items", []).append(_item)
         have_count += 1
         have_bytes += n
         STATE.ambient_progress["done"] += 1
@@ -1551,6 +1625,7 @@ def _ambient_status():
     return {
         "enabled": STATE.ambient_enabled,
         "active": STATE.ambient_active,
+        "smartRotate": STATE.ambient_smart_rotate,
         "links": links,
         "photos": len(photos),
         "bytes": sum(os.path.getsize(p) for p, _ in photos),
@@ -4383,6 +4458,11 @@ class Handler(BaseHTTPRequestHandler):
             _ambient_save_state()
             if not STATE.casting and not STATE.link_active:
                 to_idle("ambient album selected")
+        elif action == "set_smart_rotate":
+            STATE.ambient_smart_rotate = bool(data.get("enabled"))
+            _ambient_save_state()
+            if STATE.ambient_smart_rotate:
+                _ambient_backdrop_pass_async()
         elif action == "set_enabled":
             STATE.ambient_enabled = bool(data.get("enabled"))
             _ambient_save_state()

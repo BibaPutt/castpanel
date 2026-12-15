@@ -203,6 +203,13 @@ fun SettingsScreen(
                 checked = ambientStatus?.enabled == true,
                 onCheckedChange = { state.setAmbientEnabled(it) },
             )
+            SettingSwitchRow(
+                icon = Icons.Filled.Image,
+                title = "Smart rotation",
+                subtitle = "Auto-rotate sideways photos (face detection)",
+                checked = ambientStatus?.smartRotate == true,
+                onCheckedChange = { state.setAmbientSmartRotate(it) },
+            )
             if (pairedRow == null) {
                 Spacer(Modifier.height(12.dp))
                 Text(

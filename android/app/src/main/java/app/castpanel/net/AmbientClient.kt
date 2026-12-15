@@ -26,6 +26,8 @@ data class AmbientStatus(
     val enabled: Boolean,
     /** Albums ticked to play now; empty = all albums mixed. */
     val activeUrls: List<String>,
+    /** Smart face-detection auto-rotation of sideways photos. */
+    val smartRotate: Boolean = false,
     val links: List<AmbientLink>,
     val photos: Int,
     val bytes: Long,
@@ -181,6 +183,7 @@ class AmbientClient(
         return AmbientStatus(
             enabled = json.optBoolean("enabled"),
             activeUrls = parseActiveUrls(json),
+            smartRotate = json.optBoolean("smartRotate"),
             links = links,
             photos = json.optInt("photos"),
             bytes = json.optLong("bytes"),
