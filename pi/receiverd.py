@@ -900,27 +900,36 @@ def _img_dims(path):
         return None
 
 
-def _ambient_fix_rotation(path, node_w, node_h):
+def _ambient_fix_rotation(path, node_w, node_h, manual_dir=None):
     """Auto-rotate sideways photos: Google's sized derivatives carry
     no EXIF orientation, so a photo stored landscape with a portrait
     display size (or vice versa) arrives sideways. When the decoded
     pixel orientation disagrees with the album node's own w/h,
     transpose the pixels to the node's orientation. Returns True
     when the file was rotated."""
-    try:
-        nw, nh = int(node_w or 0), int(node_h or 0)
-    except (TypeError, ValueError):
-        return False
-    if not nw or not nh or nw == nh:
-        return False
-    dims = _img_dims(path)
-    if not dims or dims[0] == dims[1]:
-        return False
-    if (dims[0] > dims[1]) == (nw > nh):
-        return False
-    # Landscape file, portrait node: EXIF-6 style, rotate CW.
-    # Portrait file, landscape node: EXIF-8 style, rotate CCW.
-    direction = 1 if dims[0] > dims[1] else 2
+    if manual_dir in (1, 2):
+        # Owner-audited sideways photo (item["rot_fix"]): here the
+        # pixels and the node dims AGREE (both landscape), so only
+        # the eyeball-verified direction stored on the item fixes
+        # it. Applied once; the caller sets rot_applied so a later
+        # pass never rotates it back.
+        direction = manual_dir
+        dims = _img_dims(path) or (0, 0)
+    else:
+        try:
+            nw, nh = int(node_w or 0), int(node_h or 0)
+        except (TypeError, ValueError):
+            return False
+        if not nw or not nh or nw == nh:
+            return False
+        dims = _img_dims(path)
+        if not dims or dims[0] == dims[1]:
+            return False
+        if (dims[0] > dims[1]) == (nw > nh):
+            return False
+        # Landscape file, portrait node: rotate CW.
+        # Portrait file, landscape node: rotate CCW.
+        direction = 1 if dims[0] > dims[1] else 2
     tmp = path + ".rot.tmp.jpg"
     if _ffmpeg("-i", path, "-vf", "transpose=dir=%d" % direction,
                "-q:v", "3", "-frames:v", "1", tmp):
@@ -981,8 +990,12 @@ def _ambient_backdrop_pass():
                     targets.append((path, it))
         made = fixed = 0
         for path, it in targets:
-            if _ambient_fix_rotation(path, it.get("w"), it.get("h")):
+            manual = None if it.get("rot_applied") else it.get("rot_fix")
+            if _ambient_fix_rotation(path, it.get("w"), it.get("h"),
+                                     manual):
                 fixed += 1
+                if manual:
+                    it["rot_applied"] = True
             if _ambient_ensure_backdrop(path):
                 made += 1
                 if made % 25 == 0:
@@ -990,6 +1003,8 @@ def _ambient_backdrop_pass():
                         % (made, len(targets)))
         log("ambient backdrop pass done: %d generated, %d rotated "
             "(%d photos)" % (made, fixed, len(targets)))
+        if fixed:
+            _ambient_save_state()
         if STATE.screen == "ambient":
             to_idle("ambient backdrops ready")
     except Exception as exc:
