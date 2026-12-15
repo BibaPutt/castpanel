@@ -79,6 +79,8 @@ class VideoCaptureService : Service() {
     @Volatile private var lastSyncReqMs: Long = 0L
     @Volatile private var firstPtsUs: Long = -1L
     @Volatile private var firstWallUs: Long = 0L
+    @Volatile private var lastPtsUs: Long = -1L
+    @Volatile private var lastAgeUs: Long = 0L
     // Sender pacing (field finding): unpaced 6 Mbps IDR bursts over wlan
     // tail-dropped in the phone TX queue (~45% AU completion at the Pi).
     // Token bucket refilled at 10 Mbps, burst credit 128 KB, slept on the
@@ -274,6 +276,17 @@ class VideoCaptureService : Service() {
         if (!running.get()) return
         val newSpec = VideoEncoderSpec.specFor(w, h)
         val old = encoder ?: return
+        // WH025 field fix 3: pick the new encoder BEFORE stopping the old
+        // one, and never let a failed pick escape (callers are
+        // Handler.post: an uncaught throw here killed the process
+        // mid-cast, field 2026-12-15 ~23:49). On failure the old
+        // encoder keeps running and the watchdog retries later.
+        val (enc, effectiveSpec, surface) = try {
+            pickAndStartEncoder(newSpec)
+        } catch (t: Throwable) {
+            Log.e(TAG, "encoder restart: pick failed, keeping old encoder", t)
+            return
+        }
         try {
             old.stop()
         } catch (_: IllegalStateException) {
@@ -281,14 +294,16 @@ class VideoCaptureService : Service() {
         runCatching { old.release() }
         csdLatch = CountDownLatch(1)
         firstPtsUs = -1L
+        lastPtsUs = -1L
+        lastAgeUs = 0L
         paceCreditBytes = PACE_BURST_BYTES
         paceLastNs = System.nanoTime()
         lastSyncReqMs = 0L
+        lastAuUptimeMs = SystemClock.uptimeMillis() // grace for first AU
         spsNal = null
         ppsNal = null
         publisher?.spsB64 = null
         publisher?.ppsB64 = null
-        val (enc, effectiveSpec, surface) = pickAndStartEncoder(newSpec)
         encoder = enc
         spec = effectiveSpec
         VideoCaptureState.width.value = effectiveSpec.width
@@ -304,7 +319,7 @@ class VideoCaptureService : Service() {
 
     // ---------------------------------------------------------------- encoder
 
-    private fun formatFor(s: VideoEncoderSpec, withProfile: Boolean, minimal: Boolean = false): MediaFormat =
+    private fun formatFor(s: VideoEncoderSpec, withProfile: Boolean, minimal: Boolean = false, vendor: Boolean = true): MediaFormat =
         MediaFormat.createVideoFormat(s.mime, s.width, s.height).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, s.colorFormat)
             if (!minimal) {
@@ -314,7 +329,7 @@ class VideoCaptureService : Service() {
                 setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                 // WH025: encoder latency hint ("latency" key, API 31+;
                 // literal so older stubs compile, ignored where unsupported).
-                runCatching { setInteger("latency", 1) }
+                if (vendor) runCatching { setInteger("latency", 1) }
                 // scrcpy SurfaceEncoder patterns (Apache-2.0; see
                 // third_party/NOTICE.md): KEY_FRAME_RATE does not throttle
                 // surface-input emission (per-vsync ~60/s on qcom) — the
@@ -322,7 +337,7 @@ class VideoCaptureService : Service() {
                 // priority and repeat-previous-frame-after one frame
                 // interval so slow surfaces still emit at s.fps
                 // (scrcpy REPEAT_FRAME_DELAY_US pattern).
-                setFloat("max-fps-to-encoder", s.fps.toFloat())
+                if (vendor) setFloat("max-fps-to-encoder", s.fps.toFloat())
                 setInteger(MediaFormat.KEY_PRIORITY, 0)
                 // Task C lag fix (2026-12-15): field SPS carries NO VUI
                 // timing info, so the Pi demuxer assumes 25 fps and
@@ -343,6 +358,15 @@ class VideoCaptureService : Service() {
                 // CBR mush would deny them (motion pixelation fix).
                 setInteger(MediaFormat.KEY_OPERATING_RATE, s.fps)
                 setInteger(MediaFormat.KEY_BITRATE_MODE, 1) // BITRATE_MODE_VBR (literal: constant unresolved in this SDK stub)
+            }
+            if (minimal) {
+                // Field fix 3: minimal must still repeat the last frame on
+                // a static screen (standard keys only, no vendor keys).
+                // Minimal winning the variant race is the prime suspect
+                // for field "1 frame sent" on a still home screen.
+                setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                setInteger(MediaFormat.KEY_PRIORITY, 0)
+                setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, (1_000_000L / s.fps))
             }
             if (withProfile) {
                 setInteger(MediaFormat.KEY_PROFILE, s.profile)
@@ -381,17 +405,24 @@ class VideoCaptureService : Service() {
         // (spec, withProfile, minimal) — minimal isolates a poison format key
         // (field finding 2026-12-14: full formats failed on ALL THREE encoders
         // of the moto phone incl. OMX.qcom role error -1010; probing which key).
+        // Field fix 3: "safe" variants (vendor=false) drop only the
+        // private/vendor keys ("latency", "max-fps-to-encoder") that can
+        // poison configure with BAD_VALUE on non-qcom encoders, while
+        // keeping every standard key incl. REPEAT_PREVIOUS_FRAME_AFTER.
+        data class Variant(val spec: VideoEncoderSpec, val profile: Boolean, val minimal: Boolean, val vendor: Boolean)
         val variants = listOf(
-            Triple(wanted, true, false),
-            Triple(wanted, false, false),
-            Triple(aligned, false, false),
-            Triple(aligned.copy(bitrateBps = 2_000_000), false, false),
-            Triple(wanted, false, true),
-            Triple(aligned, false, true),
+            Variant(wanted, true, false, true),
+            Variant(wanted, false, false, true),
+            Variant(wanted, true, false, false),
+            Variant(aligned, false, false, true),
+            Variant(aligned, false, false, false),
+            Variant(aligned.copy(bitrateBps = 2_000_000), false, false, false),
+            Variant(wanted, false, true, false),
+            Variant(aligned, false, true, false),
         )
         var lastError: Throwable? = null
         for (name in names) {
-            for ((variantSpec, withProfile, minimal) in variants) {
+            for (v in variants) {
                 var codec: MediaCodec? = null
                 try {
                     codec = if (name == "__default__") {
@@ -403,14 +434,14 @@ class VideoCaptureService : Service() {
                     // CONFIGURE_FLAG_ENCODE is required: flags=0 made ACodec
                     // request decoder role 'video_decoder.avc' and every
                     // encoder on the moto failed configure (field finding).
-                    codec.configure(formatFor(variantSpec, withProfile, minimal), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                    codec.configure(formatFor(v.spec, v.profile, v.minimal, v.vendor), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                     val surface = codec.createInputSurface()
                     codec.start()
-                    Log.i(TAG, "encoder $name profile=$withProfile minimal=$minimal ${variantSpec.width}x${variantSpec.height}@${variantSpec.bitrateBps}")
-                    return Triple(codec, variantSpec, surface)
+                    Log.i(TAG, "encoder $name profile=${v.profile} minimal=${v.minimal} vendor=${v.vendor} ${v.spec.width}x${v.spec.height}@${v.spec.bitrateBps}")
+                    return Triple(codec, v.spec, surface)
                 } catch (t: Throwable) {
                     lastError = t
-                    Log.w(TAG, "encoder $name ${variantSpec.width}x${variantSpec.height} profile=$withProfile minimal=$minimal failed: ${t.message}")
+                    Log.w(TAG, "encoder $name ${v.spec.width}x${v.spec.height} profile=${v.profile} minimal=${v.minimal} vendor=${v.vendor} failed: ${t.message}")
                     runCatching { codec?.release() }
                 }
             }
@@ -522,7 +553,18 @@ class VideoCaptureService : Service() {
             firstPtsUs = presentationTimeUs
             firstWallUs = wallUs
         }
-        val ageUs = (wallUs - firstWallUs) - (presentationTimeUs - firstPtsUs)
+        // Repeat-previous frames (static screen) may carry a
+        // non-advancing codec PTS on some encoders: PTS-based age would
+        // grow unboundedly and drop-on-lag would bin every repeated
+        // frame until the next IDR ("1 frame sent" on a still screen).
+        // Repeated-PTS AUs reuse the last real age instead.
+        val repeatedPts = lastPtsUs >= 0L && presentationTimeUs <= lastPtsUs
+        val ageUs = if (repeatedPts) {
+            lastAgeUs
+        } else {
+            lastPtsUs = presentationTimeUs
+            ((wallUs - firstWallUs) - (presentationTimeUs - firstPtsUs)).also { lastAgeUs = it }
+        }
         val hasIdrEarly = nals.any { (it.firstOrNull()?.toInt()?.and(0x1F)) == 5 }
         // WH025 drop-on-lag: bounded latency beats late frames.
         if (dropUntilIdr && !hasIdrEarly) {
