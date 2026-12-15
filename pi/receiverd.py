@@ -392,7 +392,6 @@ Style: Hint,DejaVu Sans,22,&H00777777,&H000000FF,&H00000000,&H64000000,0,0,0,0,1
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 Dialogue: 0,0:00:00.00,9:59:59.00,Top,,0,0,0,,{\\pos(48,36)}CASTPANEL
 Dialogue: 0,0:00:00.00,9:59:59.00,Name,,0,0,0,,{\\pos(640,196)}%s
-Dialogue: 0,0:00:00.00,9:59:59.00,Big,,0,0,0,,{\\p1\\1c&HE69B2E&\\pos(490,252)}m 0 0 l 300 0 l 300 5 l 0 5{\\p0}
 Dialogue: 0,0:00:00.00,9:59:59.00,Big,,0,0,0,,{\\pos(640,330)}%s
 Dialogue: 0,0:00:00.00,9:59:59.00,Sub,,0,0,0,,{\\pos(640,440)}%s
 Dialogue: 0,0:00:00.00,9:59:59.00,Hint,,0,0,0,,{\\pos(640,664)}%s
@@ -414,7 +413,7 @@ def ensure_screens():
         log("screens dir create failed:", exc)
         return
     meta = load_json(SCREENS_META_PATH, {})
-    want = {"name": STATE.name, "ip": primary_ip(), "v": "owner-classic-2"}
+    want = {"name": STATE.name, "ip": primary_ip(), "v": "owner-classic-3"}
     have = all(os.path.exists(p) for p in
                (IDLE_PNG_PATH, CONNECTING_MP4_PATH, NOWPLAYING_PNG_PATH))
     if have and meta.get("name") == want["name"] and meta.get("ip") == want["ip"] and meta.get("v") == want["v"]:
