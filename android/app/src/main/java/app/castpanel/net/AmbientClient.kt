@@ -1,0 +1,114 @@
+package app.castpanel.net
+
+import android.util.Log
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.concurrent.TimeUnit
+
+data class AmbientLink(
+    val url: String,
+    val title: String?,
+    val count: Int,
+    val totalOnPage: Int?,
+    val error: String?,
+)
+
+data class AmbientStatus(
+    val enabled: Boolean,
+    val links: List<AmbientLink>,
+    val photos: Int,
+    val bytes: Long,
+    val lastSyncEpochSec: Double?,
+    val lastError: String?,
+    val refreshing: Boolean,
+    val progressDone: Int,
+    val progressTotal: Int,
+)
+
+/**
+ * WH026 ambient idle API on receiverd: GET /ambient, POST /ambient
+ * {action: set_links|set_enabled|refresh} -> status JSON, plus
+ * piTempC on GET /health. LAN-only, same posture as /pair.
+ * Blocking calls — invoke off the main thread.
+ */
+class AmbientClient(
+    private val http: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(10, TimeUnit.SECONDS)
+        .build(),
+) {
+    fun fetchStatus(host: String, port: Int): AmbientStatus? =
+        runCatching {
+            val request = Request.Builder()
+                .url("http://$host:$port/ambient").get().build()
+            http.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) null
+                else response.body?.string()?.let { parseStatus(JSONObject(it)) }
+            }
+        }.onFailure { Log.w(TAG, "ambient status from $host:$port failed", it) }.getOrNull()
+
+    fun postAmbient(host: String, port: Int, body: JSONObject): AmbientStatus? =
+        runCatching {
+            val request = Request.Builder()
+                .url("http://$host:$port/ambient")
+                .post(body.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+            http.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) null
+                else response.body?.string()?.let { parseStatus(JSONObject(it)) }
+            }
+        }.onFailure { Log.w(TAG, "ambient post to $host:$port failed", it) }.getOrNull()
+
+    fun fetchPiTemp(host: String, port: Int): Double? =
+        runCatching {
+            val request = Request.Builder()
+                .url("http://$host:$port/health").get().build()
+            http.newCall(request).execute().use { response ->
+                val text = if (response.isSuccessful) response.body?.string() else null
+                val json = text?.let { JSONObject(it) }
+                if (json != null && !json.isNull("piTempC")) {
+                    json.optDouble("piTempC").takeIf { !it.isNaN() }
+                } else {
+                    null
+                }
+            }
+        }.onFailure { Log.w(TAG, "pi temp from $host:$port failed", it) }.getOrNull()
+
+    private fun JSONObject.optStrOrNull(key: String): String? =
+        if (isNull(key)) null else optString(key).ifEmpty { null }
+
+    private fun parseStatus(json: JSONObject): AmbientStatus {
+        val links = mutableListOf<AmbientLink>()
+        val arr = json.optJSONArray("links") ?: JSONArray()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            links += AmbientLink(
+                url = o.optString("url"),
+                title = o.optStrOrNull("title"),
+                count = o.optInt("count"),
+                totalOnPage = if (o.isNull("totalOnPage")) null else o.optInt("totalOnPage"),
+                error = o.optStrOrNull("error"),
+            )
+        }
+        val progress = json.optJSONObject("progress")
+        return AmbientStatus(
+            enabled = json.optBoolean("enabled"),
+            links = links,
+            photos = json.optInt("photos"),
+            bytes = json.optLong("bytes"),
+            lastSyncEpochSec = if (json.isNull("lastSync")) null else json.optDouble("lastSync"),
+            lastError = json.optStrOrNull("lastError"),
+            refreshing = json.optBoolean("refreshing"),
+            progressDone = progress?.optInt("done") ?: 0,
+            progressTotal = progress?.optInt("total") ?: 0,
+        )
+    }
+
+    private companion object {
+        const val TAG = "CastPanelAmbient"
+    }
+}

@@ -16,6 +16,8 @@ import app.castpanel.adfree.AdFreeResolver
 import app.castpanel.adfree.ResolveResult
 import app.castpanel.control.AppLog
 import app.castpanel.control.PhoneApiServer
+import app.castpanel.net.AmbientClient
+import app.castpanel.net.AmbientStatus
 import app.castpanel.net.ControlClient
 import app.castpanel.net.ControlStatus
 import app.castpanel.net.DiscoveredReceiver
@@ -147,6 +149,59 @@ class CastPanelState(context: Context) {
     // Lane AF-2 (link casting, PLAN SS6.5): Pi-ack-gated link session state.
     private val _linkState = MutableStateFlow<LinkUiState>(LinkUiState.Idle)
     val linkState: StateFlow<LinkUiState> = _linkState.asStateFlow()
+
+    // WH026 ambient idle: Pi-downloaded Google Photos slideshow shown
+    // on the TV when idle (receiverd /ambient). The Settings screen
+    // polls refreshAmbient() every 10 s while visible.
+    private val ambientClient = AmbientClient()
+    private val _ambientStatus = MutableStateFlow<AmbientStatus?>(null)
+    val ambientStatus: StateFlow<AmbientStatus?> = _ambientStatus.asStateFlow()
+    private val _piTempC = MutableStateFlow<Double?>(null)
+    val piTempC: StateFlow<Double?> = _piTempC.asStateFlow()
+    private val _ambientError = MutableStateFlow<String?>(null)
+    val ambientError: StateFlow<String?> = _ambientError.asStateFlow()
+
+    private fun ambientTarget(): Pair<String, Int>? =
+        _stored.value?.let { it.host to it.port }
+            ?: rows.value.firstOrNull { it.paired }?.let { it.host to it.port }
+
+    fun refreshAmbient() {
+        val (host, port) = ambientTarget() ?: return
+        scope.launch(Dispatchers.IO) {
+            ambientClient.fetchStatus(host, port)?.let { _ambientStatus.value = it }
+            ambientClient.fetchPiTemp(host, port)?.let { _piTempC.value = it }
+        }
+    }
+
+    private fun postAmbient(body: JSONObject) {
+        val target = ambientTarget()
+        if (target == null) {
+            _ambientError.value = "No paired receiver."
+            return
+        }
+        val (host, port) = target
+        _ambientError.value = null
+        scope.launch(Dispatchers.IO) {
+            val status = ambientClient.postAmbient(host, port, body)
+            if (status != null) {
+                _ambientStatus.value = status
+            } else {
+                _ambientError.value = "Could not reach the Pi. Check Wi-Fi and try again."
+            }
+        }
+    }
+
+    fun setAmbientEnabled(on: Boolean) =
+        postAmbient(JSONObject().put("action", "set_enabled").put("enabled", on))
+
+    fun setAmbientLinks(links: List<String>) {
+        val arr = org.json.JSONArray()
+        links.forEach { arr.put(it) }
+        postAmbient(JSONObject().put("action", "set_links").put("links", arr))
+    }
+
+    fun refreshAmbientPhotos() =
+        postAmbient(JSONObject().put("action", "refresh"))
 
     // WH025 PATCH: explicit control target. Pi iff a Watch link session
     // is active on the Pi (WaitingPiAck counts: the Pi owns playback

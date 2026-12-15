@@ -20,6 +20,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Cast
 import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Insights
 import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material3.Icon
@@ -52,7 +53,11 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.platform.LocalContext
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /**
  * S4 — Settings (PLAN.md §4.3). BitChord styling: pill segmented controls
@@ -170,6 +175,158 @@ fun SettingsScreen(
                 checked = keepScreenOn,
                 onCheckedChange = { keepScreenOn = it },
             )
+        }
+
+        Spacer(Modifier.height(24.dp))
+        // WH026: ambient idle \u2014 the Pi downloads public Google Photos
+        // albums itself and plays them as a slideshow when idle.
+        SectionTitle("Ambient idle")
+        val ambientStatus by state.ambientStatus.collectAsState()
+        val piTempC by state.piTempC.collectAsState()
+        val ambientError by state.ambientError.collectAsState()
+        var newAlbumLink by remember { mutableStateOf("") }
+        LaunchedEffect(Unit) {
+            while (true) {
+                state.refreshAmbient()
+                delay(10_000)
+            }
+        }
+        GlassCard(modifier = Modifier.fillMaxWidth()) {
+            SettingSwitchRow(
+                icon = Icons.Filled.Image,
+                title = "Ambient slideshow",
+                subtitle = "Google Photos albums on the TV when idle",
+                checked = ambientStatus?.enabled == true,
+                onCheckedChange = { state.setAmbientEnabled(it) },
+            )
+            if (pairedRow == null) {
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    text = "Pair a receiver first \u2014 albums download onto the Pi itself.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else if (ambientStatus != null) {
+                val status = ambientStatus!!
+                Spacer(Modifier.height(14.dp))
+                status.links.forEach { link ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = link.title ?: "Shared album",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            Text(
+                                text = when {
+                                    link.error != null -> link.error
+                                    link.totalOnPage != null ->
+                                        "${link.count} of ${link.totalOnPage} photos on the Pi"
+                                    else -> "${link.count} photos on the Pi"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (link.error != null) {
+                                    MaterialTheme.colorScheme.error
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                            )
+                        }
+                        Text(
+                            text = "Remove",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable {
+                                    state.setAmbientLinks(
+                                        status.links.map { it.url } - link.url)
+                                }
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                        )
+                    }
+                    Spacer(Modifier.height(8.dp))
+                }
+                OutlinedTextField(
+                    value = newAlbumLink,
+                    onValueChange = { newAlbumLink = it },
+                    label = { Text("Google Photos album link") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(10.dp))
+                SquirclePill(
+                    text = "Add album",
+                    style = PillStyle.Primary,
+                    enabled = newAlbumLink.trim().startsWith("http"),
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = {
+                        state.setAmbientLinks(
+                            status.links.map { it.url } + newAlbumLink.trim())
+                        newAlbumLink = ""
+                    },
+                )
+                Spacer(Modifier.height(14.dp))
+                StatRow(
+                    label = "Photos on Pi",
+                    value = "${status.photos} \u00b7 ${status.bytes / (1024 * 1024)} MB",
+                )
+                Spacer(Modifier.height(8.dp))
+                StatRow(
+                    label = "Last sync",
+                    value = status.lastSyncEpochSec?.let {
+                        SimpleDateFormat("d MMM, HH:mm", Locale.US)
+                            .format(Date((it * 1000).toLong()))
+                    } ?: "Never",
+                )
+                Spacer(Modifier.height(8.dp))
+                StatRow(
+                    label = "Pi temperature",
+                    value = piTempC?.let { "%.1f \u00b0C".format(it) } ?: "\u2014",
+                )
+                if (status.refreshing) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = "Downloading\u2026 ${status.progressDone}/${status.progressTotal}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                status.lastError?.let { err ->
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = err,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+                ambientError?.let { err ->
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = err,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+                Spacer(Modifier.height(12.dp))
+                SquirclePill(
+                    text = if (status.refreshing) "Refreshing\u2026" else "Refresh now",
+                    style = PillStyle.Secondary,
+                    enabled = !status.refreshing && status.links.isNotEmpty(),
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = { state.refreshAmbientPhotos() },
+                )
+            } else {
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    text = "Loading from the Pi\u2026",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
 
         Spacer(Modifier.height(24.dp))
