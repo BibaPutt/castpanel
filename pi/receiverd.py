@@ -1046,12 +1046,29 @@ def _ambient_try_playlist():
     _mpv_cmd("set_property", "cache-pause-initial", "no")
     _pin_mirror_profile("16MiB", "16MiB")
     first = photos[0][0]
-    mpv_loadfile(first)
-    if _mpv_get("path") != first:
+    # Field (2026-12-16): right after the set_property burst the IPC
+    # socket intermittently backpressures (EAGAIN on send) and the
+    # loadfile never lands. Replace-loadfile is idempotent, so retry
+    # until mpv's path property confirms our file is current.
+    loaded = False
+    for _attempt in range(6):
+        mpv_loadfile(first)
+        if _mpv_get("path") == first:
+            loaded = True
+            break
+        time.sleep(0.4)
+    if not loaded:
         log("ambient: loadfile did not take (path=%r)" % _mpv_get("path"))
         return False
-    for path, _meta in photos[1:]:
-        _mpv_cmd("loadfile", path, "append")
+    # Same backpressure can eat appends: top up until the playlist
+    # holds every photo (bounded).
+    for _attempt in range(4):
+        count = _mpv_get("playlist-count") or 0
+        if count >= len(photos):
+            break
+        for path, _meta in photos[count:]:
+            _mpv_cmd("loadfile", path, "append")
+        time.sleep(0.3)
     try:
         render_ambient_ass(AMBIENT_ASS_PATH, STATE)
         _mpv_cmd("sub-add", AMBIENT_ASS_PATH, "select")
