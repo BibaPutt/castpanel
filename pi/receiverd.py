@@ -324,29 +324,35 @@ def _png_bytes(width, height, rows):
 
 
 def render_idle_png(path):
-    """Dark gradient + two soft accent blobs (matches the phone backdrop).
-    Rendered at half size; mpv upscales it fullscreen (soft art anyway)
-    which keeps first-boot generation to a couple of seconds in pure
-    Python on the Pi 3B+."""
+    """Rich dark backdrop (BitChord-style): diagonal gradient, three
+    soft colour blobs (wine, blue, amber) and a gentle vignette.
+    Rendered at half size; mpv upscales it fullscreen (soft art
+    anyway) which keeps first-boot generation to a couple of seconds
+    in pure Python on the Pi 3B+."""
     width, height = WIDTH // 2, HEIGHT // 2
-    blobs = [(160, 100, 190, (122, 30, 43)), (490, 260, 210, (30, 58, 95))]
+    blobs = [(150, 95, 200, (122, 30, 43)), (500, 250, 215, (30, 58, 95)),
+             (330, 335, 240, (96, 64, 28))]
+    cx, cy = width / 2.0, height / 2.0
     rows = []
     for y in range(height):
         row = bytearray()
         t = y / (height - 1)
-        base = (13 + int(10 * t), 13 + int(11 * t), 15 + int(19 * t))
         for x in range(width):
-            r, g, b = base
-            for cx, cy, radius, (br, bg, bb) in blobs:
-                dx = (x - cx) / radius
-                dy = (y - cy) / radius
+            g = (x / width) * 0.55 + t * 0.45
+            r, gg, b = int(12 + 13 * g), int(12 + 14 * g), int(16 + 24 * g)
+            for bx, by, radius, (br, bgc, bb) in blobs:
+                dx = (x - bx) / radius
+                dy = (y - by) / radius
                 d2 = dx * dx + dy * dy
                 if d2 < 1.0:
                     w = (1.0 - d2) ** 2 * 0.55
                     r = int(r + (br - r) * w)
-                    g = int(g + (bg - g) * w)
+                    gg = int(gg + (bgc - gg) * w)
                     b = int(b + (bb - b) * w)
-            row += bytes((r, g, b))
+            dx = (x - cx) / (width / 2.0)
+            dy = (y - cy) / (height / 2.0)
+            v = max(0.60, 1.0 - 0.40 * (dx * dx + dy * dy))
+            row += bytes((int(r * v), int(gg * v), int(b * v)))
         rows.append(bytes(row))
     with open(path, "wb") as fh:
         fh.write(_png_bytes(width, height, rows))
@@ -354,31 +360,43 @@ def render_idle_png(path):
 
 
 def render_idle_ass(path, state):
-    # The code stays on screen all boot (a second phone may pair later);
-    # the sub-line just reflects whether any phone has paired yet.
+    # Structured pairing card (BitChord-clean): CASTPANEL corner label,
+    # receiver name, accent rule, big spaced code, status line, and a
+    # bottom hint with the Pi's IP. The code stays on screen all boot
+    # (a second phone may pair later); the status line reflects
+    # whether any phone has paired yet.
     sub = ("Paired \u00b7 this code also pairs a new phone" if state.paired
            else "Enter this code in CastPanel to pair")
-    middle = (state.pair_code, sub)
+    digits = " ".join(list(str(state.pair_code)))
+
+    def esc(s):
+        return (str(s).replace("\\", " ").replace("{", "")
+                .replace("}", "").replace("\n", " "))
+
+    hint = "%s \u00b7 Open CastPanel \u2192 Receivers \u2192 Add receiver" % primary_ip()
     content = """[Script Info]
 ScriptType: v4.00+
 PlayResX: 1280
 PlayResY: 720
-ScaledBorderAndShadow: no
+ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Top,DejaVu Sans,40,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,0,0,8,40,40,70,1
-Style: Sub,DejaVu Sans,32,&H00AAAAAA,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,8,40,40,140,1
-Style: Big,DejaVu Sans,120,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,6,0,1,0,0,5,40,40,0,1
-Style: Small,DejaVu Sans,30,&H00888888,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,2,40,40,60,1
+Style: Top,DejaVu Sans,26,&H009FB4D8,&H000000FF,&H00000000,&H64000000,-1,0,0,0,100,100,6,0,1,1,0,7,48,48,36,1
+Style: Name,DejaVu Sans,52,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,-1,0,0,0,100,100,4,0,1,2,0,5,0,0,0,1
+Style: Big,DejaVu Sans,118,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,-1,0,0,0,100,100,2,0,1,2,0,5,0,0,0,1
+Style: Sub,DejaVu Sans,28,&H00AAAAAA,&H000000FF,&H00000000,&H64000000,0,0,0,0,100,100,0,0,1,1,0,5,0,0,0,1
+Style: Hint,DejaVu Sans,22,&H00777777,&H000000FF,&H00000000,&H64000000,0,0,0,0,100,100,0,0,1,1,0,5,0,0,0,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
-Dialogue: 0,0:00:00.00,9:59:59.00,Top,,0,0,0,,CASTPANEL
-Dialogue: 0,0:00:00.00,9:59:59.00,Sub,,0,0,0,,%s
-Dialogue: 0,0:00:00.00,9:59:59.00,Big,,0,0,0,,%s
-Dialogue: 0,0:00:00.00,9:59:59.00,Small,,0,0,0,,%s
-""" % (state.name, middle[0], middle[1])
+Dialogue: 0,0:00:00.00,9:59:59.00,Top,,0,0,0,,{\\pos(48,36)}CASTPANEL
+Dialogue: 0,0:00:00.00,9:59:59.00,Name,,0,0,0,,{\\pos(640,196)}%s
+Dialogue: 0,0:00:00.00,9:59:59.00,Big,,0,0,0,,{\\p1\\1c&H2E9BE6&\\pos(490,252)}m 0 0 l 300 0 l 300 5 l 0 5{\\p0}
+Dialogue: 0,0:00:00.00,9:59:59.00,Big,,0,0,0,,{\\pos(640,330)}%s
+Dialogue: 0,0:00:00.00,9:59:59.00,Sub,,0,0,0,,{\\pos(640,440)}%s
+Dialogue: 0,0:00:00.00,9:59:59.00,Hint,,0,0,0,,{\\pos(640,664)}%s
+""" % (esc(state.name), esc(digits), esc(sub), esc(hint))
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(content)
 
@@ -396,7 +414,7 @@ def ensure_screens():
         log("screens dir create failed:", exc)
         return
     meta = load_json(SCREENS_META_PATH, {})
-    want = {"name": STATE.name, "ip": primary_ip(), "v": "owner-classic-1"}
+    want = {"name": STATE.name, "ip": primary_ip(), "v": "owner-classic-2"}
     have = all(os.path.exists(p) for p in
                (IDLE_PNG_PATH, CONNECTING_MP4_PATH, NOWPLAYING_PNG_PATH))
     if have and meta.get("name") == want["name"] and meta.get("ip") == want["ip"] and meta.get("v") == want["v"]:
@@ -410,11 +428,22 @@ def ensure_screens():
         render_idle_png(IDLE_PNG_PATH)
     except Exception as exc:
         log("idle.png generation FAILED:", exc)
-    ok = _ffmpeg("-f", "lavfi", "-i", "color=c=0x0d0d12:s=1280x720:r=15",
-                 "-t", "2",
-                 "-vf", "drawtext=fontfile=%s:text='Connecting...':x=(w-text_w)/2:y=(h-text_h)/2:fontsize=64:fontcolor=white" % font,
+    # Flowing dark gradient (gradients lavfi source) under the same
+    # centred label; older ffmpeg builds lack the source -> flat
+    # colour fallback, identical layout.
+    conn_vf = ("drawtext=fontfile=%s:text='CASTPANEL':x=48:y=36:fontsize=28:fontcolor=0x9fb4d8,"
+               "drawtext=fontfile=%s:text='Connecting':x=(w-text_w)/2:y=(h-text_h)/2-20:fontsize=72:fontcolor=white,"
+               "drawtext=fontfile=%s:text='to your phone':x=(w-text_w)/2:y=(h-text_h)/2+58:fontsize=36:fontcolor=0x9fb4d8" % (font, font, font))
+    ok = _ffmpeg("-f", "lavfi", "-i",
+                 "gradients=s=1280x720:r=15:d=3:c0=0x0d0d12:c1=0x16222e:c2=0x2a1620:c3=0x101820:nb_colors=4:speed=0.008",
+                 "-t", "3", "-vf", conn_vf,
                  "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
                  "-pix_fmt", "yuv420p", CONNECTING_MP4_PATH)
+    if not ok:
+        ok = _ffmpeg("-f", "lavfi", "-i", "color=c=0x0d0d12:s=1280x720:r=15",
+                     "-t", "2", "-vf", conn_vf,
+                     "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                     "-pix_fmt", "yuv420p", CONNECTING_MP4_PATH)
     if not ok:
         log("connecting.mp4 generation FAILED")
     ok = _ffmpeg("-f", "lavfi", "-i", bg, "-frames:v", "1",
@@ -823,23 +852,153 @@ def _ambient_save_state():
         "last_error": STATE.ambient_last_error})
 
 
+def _ambient_backdrop_path(orig_path):
+    """Blur-fill 1920x1080 derivative sitting next to the original."""
+    if orig_path.endswith(".jpg"):
+        return orig_path[:-4] + ".bg.jpg"
+    return orig_path + ".bg.jpg"
+
+
 def _ambient_photos():
-    """[(abspath, meta)] for every indexed item whose file exists,
-    newest capture first. meta: {id, date_ms, album, link}."""
+    """[(display_abspath, meta)] for every indexed item whose file
+    exists, newest capture first. The display path is the blur-fill
+    backdrop derivative when one has been generated, else the
+    original. meta: {id, date_ms, album, link, orig, w, h}."""
     out = []
+    seen = set()
     for link in STATE.ambient_links:
         alb = STATE.ambient_albums.get(link) or {}
         for it in alb.get("items", []):
             rel = it.get("file") or ""
             path = os.path.join(AMBIENT_DIR, rel)
-            if rel and os.path.isfile(path):
-                out.append((path, {"id": it.get("id"),
-                                   "date_ms": it.get("date_ms"),
-                                   "album": (STATE.ambient_names.get(link)
-                                             or alb.get("title") or ""),
-                                   "link": link}))
+            if not rel or path in seen or not os.path.isfile(path):
+                continue
+            seen.add(path)
+            bg = _ambient_backdrop_path(path)
+            out.append((bg if os.path.isfile(bg) else path,
+                        {"id": it.get("id"),
+                         "date_ms": it.get("date_ms"),
+                         "album": (STATE.ambient_names.get(link)
+                                   or alb.get("title") or ""),
+                         "link": link, "orig": path,
+                         "w": it.get("w"), "h": it.get("h")}))
     out.sort(key=lambda x: x[1]["date_ms"] or 0, reverse=True)
     return out
+
+
+def _img_dims(path):
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "quiet", "-select_streams", "v:0",
+             "-show_entries", "stream=width,height", "-of", "csv=p=0",
+             path], capture_output=True, text=True, timeout=10).stdout
+        w, h = out.strip().split(",")[:2]
+        return int(w), int(h)
+    except Exception:
+        return None
+
+
+def _ambient_fix_rotation(path, node_w, node_h):
+    """Auto-rotate sideways photos: Google's sized derivatives carry
+    no EXIF orientation, so a photo stored landscape with a portrait
+    display size (or vice versa) arrives sideways. When the decoded
+    pixel orientation disagrees with the album node's own w/h,
+    transpose the pixels to the node's orientation. Returns True
+    when the file was rotated."""
+    try:
+        nw, nh = int(node_w or 0), int(node_h or 0)
+    except (TypeError, ValueError):
+        return False
+    if not nw or not nh or nw == nh:
+        return False
+    dims = _img_dims(path)
+    if not dims or dims[0] == dims[1]:
+        return False
+    if (dims[0] > dims[1]) == (nw > nh):
+        return False
+    # Landscape file, portrait node: EXIF-6 style, rotate CW.
+    # Portrait file, landscape node: EXIF-8 style, rotate CCW.
+    direction = 1 if dims[0] > dims[1] else 2
+    tmp = path + ".rot.tmp.jpg"
+    if _ffmpeg("-i", path, "-vf", "transpose=dir=%d" % direction,
+               "-q:v", "3", "-frames:v", "1", tmp):
+        os.replace(tmp, path)
+        try:
+            os.unlink(_ambient_backdrop_path(path))
+        except OSError:
+            pass
+        log("ambient: auto-rotated %s (file %dx%d vs node %dx%d)"
+            % (os.path.basename(path), dims[0], dims[1], nw, nh))
+        return True
+    return False
+
+
+def _ambient_ensure_backdrop(path):
+    """Generate the blur-fill 1920x1080 TV frame for one photo: the
+    picture blown up, Gaussian-blurred and darkened as the backdrop,
+    the sharp picture fitted whole on top — no black bars, the
+    music-card treatment. No-op when it already exists."""
+    bg = _ambient_backdrop_path(path)
+    if os.path.isfile(bg):
+        return False
+    graph = ("[0:v]split=2[bgs][fgs];"
+             "[bgs]scale=1920:1080:force_original_aspect_ratio=increase,"
+             "crop=1920:1080,gblur=sigma=30,eq=brightness=-0.42:"
+             "saturation=0.85[bg];"
+             "[fgs]scale=1920:1080:force_original_aspect_ratio=decrease[fg];"
+             "[bg][fg]overlay=(W-w)/2:(H-h)/2,format=yuv420p[out]")
+    tmp = bg + ".tmp.jpg"
+    if _ffmpeg("-i", path, "-filter_complex", graph, "-map", "[out]",
+               "-q:v", "4", "-frames:v", "1", tmp):
+        os.replace(tmp, bg)
+        return True
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    return False
+
+
+def _ambient_backdrop_pass():
+    """One-time-per-boot sweep: auto-rotate any sideways originals
+    and generate blur-fill backdrops for photos that lack them.
+    Runs on its own thread so refresh/slideshow never wait on it."""
+    if getattr(STATE, "ambient_pass_running", False):
+        return
+    STATE.ambient_pass_running = True
+    try:
+        seen = set()
+        targets = []
+        for link in list(STATE.ambient_links):
+            alb = STATE.ambient_albums.get(link) or {}
+            for it in alb.get("items", []):
+                rel = it.get("file") or ""
+                path = os.path.join(AMBIENT_DIR, rel)
+                if rel and path not in seen and os.path.isfile(path):
+                    seen.add(path)
+                    targets.append((path, it))
+        made = fixed = 0
+        for path, it in targets:
+            if _ambient_fix_rotation(path, it.get("w"), it.get("h")):
+                fixed += 1
+            if _ambient_ensure_backdrop(path):
+                made += 1
+                if made % 25 == 0:
+                    log("ambient backdrop pass: %d/%d done"
+                        % (made, len(targets)))
+        log("ambient backdrop pass done: %d generated, %d rotated "
+            "(%d photos)" % (made, fixed, len(targets)))
+        if STATE.screen == "ambient":
+            to_idle("ambient backdrops ready")
+    except Exception as exc:
+        log("ambient backdrop pass failed:", exc)
+    finally:
+        STATE.ambient_pass_running = False
+
+
+def _ambient_backdrop_pass_async():
+    threading.Thread(target=_ambient_backdrop_pass, daemon=True,
+                     name="ambient-backdrop").start()
 
 
 def _ambient_play_photos():
@@ -880,13 +1039,18 @@ def _ambient_prune():
         if not photos:
             return
         path, meta = photos[-1]  # oldest (list is newest-first)
+        orig = meta.get("orig") or path
         try:
-            os.unlink(path)
+            os.unlink(orig)
         except OSError:
             return
+        try:
+            os.unlink(_ambient_backdrop_path(orig))
+        except OSError:
+            pass
         alb = STATE.ambient_albums.get(meta["link"]) or {}
         alb["items"] = [it for it in alb.get("items", [])
-                         if os.path.join(AMBIENT_DIR, it.get("file") or "") != path]
+                         if os.path.join(AMBIENT_DIR, it.get("file") or "") != orig]
         log("ambient prune: removed %s (caps %d photos / %d MB)"
             % (path, AMBIENT_MAX_PHOTOS, AMBIENT_MAX_BYTES // (1024 * 1024)))
 
@@ -927,6 +1091,10 @@ def _ambient_refresh_inner():
             if iid in known:
                 if ts is not None:
                     known[iid]["date_ms"] = int(ts)
+                if (isinstance(node[1], list) and len(node[1]) > 2
+                        and isinstance(node[1][1], int)
+                        and isinstance(node[1][2], int)):
+                    known[iid]["w"], known[iid]["h"] = node[1][1], node[1][2]
                 continue
             candidates.append((int(ts) if ts else 0, link, album_dir, node))
         log("ambient: %s (%r) %d photos on page 1"
@@ -956,8 +1124,14 @@ def _ambient_refresh_inner():
             log("ambient: download %s failed: %s" % (iid, exc))
             continue
         ts = node[2] if len(node) > 2 and isinstance(node[2], (int, float)) else None
+        nw = node[1][1] if isinstance(node[1], list) and len(node[1]) > 2 else None
+        nh = node[1][2] if isinstance(node[1], list) and len(node[1]) > 2 else None
+        _ambient_fix_rotation(dest, nw, nh)
+        _ambient_ensure_backdrop(dest)
         STATE.ambient_albums[link].setdefault("items", []).append(
-            {"id": iid, "file": rel, "date_ms": int(ts) if ts else None})
+            {"id": iid, "file": rel, "date_ms": int(ts) if ts else None,
+             "w": nw if isinstance(nw, int) else None,
+             "h": nh if isinstance(nh, int) else None})
         have_count += 1
         have_bytes += n
         STATE.ambient_progress["done"] += 1
@@ -998,39 +1172,60 @@ def _ambient_kick(reason):
     return True
 
 
-def render_ambient_ass(path, state):
-    """Pairing code top-right (small) + album names bottom-left.
-    The per-photo date goes through osd-msg1 (see _ambient_osd_loop)
-    so it can change per file without re-rendering the ASS.
-    (Modelled on render_idle_ass.)"""
-    titles = []
-    for link in state.ambient_links:
-        alb = state.ambient_albums.get(link) or {}
-        t = (state.ambient_names.get(link) or alb.get("title") or "").strip()
-        if t and t not in titles:
-            titles.append(t)
-    album_line = " \u00b7 ".join(titles)[:80]
-
+def render_ambient_ass(path, state, meta=None, index=None, total=None,
+                       temp_c=None):
+    """Structured slideshow overlay (BitChord-clean): pairing-code
+    chip top-right while unpaired, per-photo date + album + counter
+    bottom-left, Pi temp bottom-right. Re-rendered by the OSD loop
+    whenever any element changes."""
     def esc(s):
-        return (s.replace("\\", " ").replace("{", "")
-                 .replace("}", "").replace("\n", " "))
+        return (str(s).replace("\\", " ").replace("{", "")
+                .replace("}", "").replace("\n", " "))
 
+    events = []
+    if not state.paired:
+        digits = " ".join(list(str(state.pair_code)))
+        events.append(
+            "Dialogue: 0,0:00:00.00,9:59:59.00,Code,,0,0,0,,"
+            "{\\fs17\\1c&H9FB4D8&}PAIRING CODE\\N"
+            "{\\fs40\\1c&HFFFFFF&}%s" % esc(digits))
+    if meta:
+        date = ""
+        if meta.get("date_ms"):
+            date = datetime.datetime.fromtimestamp(
+                meta["date_ms"] / 1000.0).strftime("%d %b %Y")
+        album = esc(meta.get("album") or "")
+        counter = ("%d / %d" % (index, total)) if index and total else ""
+        sub = " \u00b7 ".join(x for x in (album, counter) if x)
+        text = ""
+        if date:
+            text += "{\\fs30\\1c&HFFFFFF&}%s" % esc(date)
+        if sub:
+            if text:
+                text += "\\N"
+            text += "{\\fs20\\1c&HBBBBBB&}%s" % sub
+        if text:
+            events.append(
+                "Dialogue: 0,0:00:00.00,9:59:59.00,Info,,0,0,0,," + text)
+    if temp_c:
+        events.append(
+            "Dialogue: 0,0:00:00.00,9:59:59.00,Temp,,0,0,0,,%d\u00b0C Pi"
+            % int(round(temp_c)))
     content = """[Script Info]
 ScriptType: v4.00+
 PlayResX: 1280
 PlayResY: 720
-ScaledBorderAndShadow: no
+ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Code,DejaVu Sans,30,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,0,0,9,40,40,30,1
-Style: Albums,DejaVu Sans,30,&H00BBBBBB,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,1,40,40,64,1
+Style: Code,DejaVu Sans,30,&H00FFFFFF,&H000000FF,&H00000000,&H990B0E14,-1,0,0,0,100,100,0,0,3,2,0,9,36,36,28,1
+Style: Info,DejaVu Sans,30,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,-1,0,0,0,100,100,0,0,1,2,0,1,36,36,30,1
+Style: Temp,DejaVu Sans,20,&H00AAAAAA,&H000000FF,&H00000000,&H64000000,0,0,0,0,100,100,0,0,1,1,0,3,36,36,34,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
-Dialogue: 0,0:00:00.00,9:59:59.00,Code,,0,0,0,,%s
-Dialogue: 0,0:00:00.00,9:59:59.00,Albums,,0,0,0,,%s
-""" % (esc(str(state.pair_code)), esc(album_line))
+%s""" % "\n".join(events)
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(content)
 
@@ -1095,6 +1290,7 @@ def _ambient_try_playlist():
             _mpv_cmd("loadfile", path, "append")
         time.sleep(0.3)
     try:
+        _mpv_cmd("set_property", "osd-msg1", "")
         render_ambient_ass(AMBIENT_ASS_PATH, STATE)
         _mpv_cmd("sub-add", AMBIENT_ASS_PATH, "select")
     except Exception as exc:
@@ -1109,38 +1305,49 @@ def _ambient_try_playlist():
 
 def _ambient_meta_for_path(path):
     for p, meta in _ambient_photos():
-        if p == path:
+        if p == path or meta.get("orig") == path:
             return meta
     return {}
 
 
 def _ambient_osd_loop():
-    """While the slideshow is on screen: per-photo capture date +
-    album via osd-msg1 (bottom-left, under the ASS album line), and
-    re-render the ASS when the pairing code rotates."""
-    last_path = None
-    last_code = None
+    """While the slideshow is on screen: keep the structured ASS
+    overlay current — re-render on photo change, pairing-code
+    rotation, pair-state change, or a whole-degree temp change.
+    (The old osd-msg1 plain-text line is gone; ASS carries it.)"""
+    last_key = None
     while True:
         time.sleep(1.5)
         try:
             if STATE.screen != "ambient":
-                last_path = None
-                last_code = None
+                last_key = None
                 continue
-            if last_code != STATE.pair_code:
-                last_code = STATE.pair_code
-                render_ambient_ass(AMBIENT_ASS_PATH, STATE)
-                _mpv_cmd("sub-reload")
             path = _mpv_get("path")
-            if path and path != last_path:
-                last_path = path
-                meta = _ambient_meta_for_path(path)
-                date = ""
-                if meta.get("date_ms"):
-                    date = datetime.datetime.fromtimestamp(
-                        meta["date_ms"] / 1000.0).strftime("%d %b %Y")
-                txt = " \u00b7 ".join(x for x in (date, meta.get("album") or "") if x)
-                _mpv_cmd("set_property", "osd-msg1", txt)
+            meta = _ambient_meta_for_path(path) if path else {}
+            temp = _pi_temp_c()
+            temp_i = int(round(temp)) if temp else None
+            index = total = None
+            if path:
+                photos = _ambient_play_photos()
+                total = len(photos)
+                for i, (p, _m) in enumerate(photos):
+                    if p == path or _m.get("orig") == path:
+                        index = i + 1
+                        break
+            key = (path, STATE.pair_code, STATE.paired, temp_i,
+                   meta.get("album"), meta.get("date_ms"), index, total)
+            if key == last_key:
+                continue
+            last_key = key
+            render_ambient_ass(AMBIENT_ASS_PATH, STATE, meta, index,
+                               total, temp)
+            tracks = _mpv_get("track-list") or []
+            has_sub = any(isinstance(t, dict) and t.get("type") == "sub"
+                          and t.get("selected") for t in tracks)
+            if has_sub:
+                _mpv_cmd("sub-reload")
+            else:
+                _mpv_cmd("sub-add", AMBIENT_ASS_PATH, "select")
         except Exception:
             pass
 
@@ -1376,6 +1583,14 @@ def render_nowplaying_ass():
         ev.append("{\\1c&H8A93A6&\\fs=30\\pos(1760,905)\\an9}%s" % _np_ms_text(dur))
     if not (STATE.cast_meta or {}).get("playing"):
         ev.append("{\\1c&HFFC266&\\fs=34\\pos(1760,150)\\an9}PAUSED")
+    _meta = STATE.cast_meta or {}
+    _app = (_meta.get("app") or "").replace("{", "").replace("}", "")
+    if _app:
+        ev.append("{\\1c&H9FB4D8&\\fs=26\\pos(1840,80)\\an9}CASTING FROM %s"
+                  % _app.upper())
+    _album = (_meta.get("album") or "").replace("{", "").replace("}", "")
+    if _album and _album != (_meta.get("title") or ""):
+        ev.append("{\\1c&H8A93A6&\\fs=28\\pos(160,862)}%s" % _album)
     head = ("[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n"
             "WrapStyle: 2\nScaledBorderAndShadow: yes\n\n"
             "[V4+ Styles]\n"
@@ -1523,6 +1738,9 @@ def render_nowplaying_card():
         f_album = _np_write_text(".np_album.txt", album)
         if f_album:
             parts.append("drawtext=fontfile=%s:textfile=%s:x=980:y=552:fontsize=34:fontcolor=white@0.45" % (font, f_album))
+    if dom:
+        parts.append("drawbox=x=982:y=332:w=72:h=6:color=0x%02x%02x%02x"
+                     % dom)
     filt = ",".join(parts)
     if STATE.art_path and os.path.exists(STATE.art_path):
         # Background = the artwork itself, blown up soft and darkened —
@@ -4079,6 +4297,15 @@ class Handler(BaseHTTPRequestHandler):
                 del STATE.ambient_albums[old]
             _ambient_save_state()
             _ambient_kick("links changed")
+        elif action == "set_name":
+            url = str(data.get("url") or "")
+            if url in STATE.ambient_links:
+                nm = str(data.get("name") or "").strip()[:60]
+                if nm:
+                    STATE.ambient_names[url] = nm
+                elif url in STATE.ambient_names:
+                    del STATE.ambient_names[url]
+                _ambient_save_state()
         elif action == "set_active":
             url = data.get("url")
             if url is not None and url not in STATE.ambient_links:
@@ -4501,12 +4728,14 @@ def main():
 
     install_lua_script()
     _ambient_load_state()
+    STATE.ambient_pass_running = False
     threading.Thread(target=code_rotation_loop, daemon=True, name="code-rotation").start()
     threading.Thread(target=remote_keys_loop, daemon=True, name="remote-keys").start()
     threading.Thread(target=mpv_health_loop, daemon=True, name="mpv-health").start()
     threading.Thread(target=_stats_loop, daemon=True, name="stats-1s").start()
     RtspServer(STATE).start()
     threading.Thread(target=_ambient_osd_loop, daemon=True, name="ambient-osd").start()
+    _ambient_backdrop_pass_async()
     if STATE.ambient_links:
         def _ambient_boot():
             time.sleep(5)

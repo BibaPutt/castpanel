@@ -49,7 +49,9 @@ import app.castpanel.ui.components.StatRow
 import android.content.Intent
 import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.VolumeOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.platform.LocalContext
 import kotlinx.coroutines.Dispatchers
@@ -186,6 +188,8 @@ fun SettingsScreen(
         val ambientError by state.ambientError.collectAsState()
         var newAlbumLink by remember { mutableStateOf("") }
         var newAlbumName by remember { mutableStateOf("") }
+        var renameUrl by remember { mutableStateOf<String?>(null) }
+        var renameText by remember { mutableStateOf("") }
         LaunchedEffect(Unit) {
             while (true) {
                 state.refreshAmbient()
@@ -291,6 +295,18 @@ fun SettingsScreen(
                                 )
                             }
                             Text(
+                                text = "Rename",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable {
+                                        renameUrl = link.url
+                                        renameText = link.name ?: link.title ?: ""
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                            )
+                            Text(
                                 text = "Remove",
                                 style = MaterialTheme.typography.labelLarge,
                                 color = MaterialTheme.colorScheme.error,
@@ -303,6 +319,31 @@ fun SettingsScreen(
                         Spacer(Modifier.height(2.dp))
                     }
                     Spacer(Modifier.height(10.dp))
+                }
+                if (renameUrl != null) {
+                    AlertDialog(
+                        onDismissRequest = { renameUrl = null },
+                        title = { Text("Rename album") },
+                        text = {
+                            OutlinedTextField(
+                                value = renameText,
+                                onValueChange = { renameText = it },
+                                label = { Text("Album name") },
+                                singleLine = true,
+                            )
+                        },
+                        confirmButton = {
+                            TextButton(onClick = {
+                                state.renameAmbientAlbum(renameUrl!!, renameText)
+                                renameUrl = null
+                            }) { Text("Save") }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { renameUrl = null }) {
+                                Text("Cancel")
+                            }
+                        },
+                    )
                 }
                 OutlinedTextField(
                     value = newAlbumName,

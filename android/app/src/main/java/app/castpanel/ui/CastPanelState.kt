@@ -214,6 +214,12 @@ class CastPanelState(context: Context) {
         postAmbientLinks(cur + (url.trim() to name.trim()))
     }
 
+    /** Rename one album (owner-given name); blank clears to Google's title. */
+    fun renameAmbientAlbum(url: String, name: String) =
+        postAmbient(
+            JSONObject().put("action", "set_name")
+                .put("url", url).put("name", name.trim()))
+
     fun removeAmbientAlbum(url: String) {
         val cur = _ambientStatus.value?.links.orEmpty()
             .filter { it.url != url }
