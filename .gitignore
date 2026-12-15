@@ -1,0 +1,13 @@
+.gradle/
+.kotlin/
+build/
+.idea/
+*.apk
+*.aab
+*.class
+*.jar
+!gradle/wrapper/gradle-wrapper.jar
+.venv/
+__pycache__/
+*.pyc
+.DS_Store

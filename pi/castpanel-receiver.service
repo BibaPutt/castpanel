@@ -1,0 +1,15 @@
+[Unit]
+Description=CastPanel receiverd (mDNS + pairing + WS control + idle card)
+After=basic.target
+
+[Service]
+User=cast
+WorkingDirectory=/home/cast/castpanel
+ExecStart=/usr/bin/python3 /home/cast/castpanel/receiverd.py
+Restart=on-failure
+RestartSec=2
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

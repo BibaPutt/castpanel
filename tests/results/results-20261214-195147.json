@@ -1,0 +1,108 @@
+{
+  "run_at": "20261214-195147",
+  "pi": "192.168.0.109",
+  "results": [
+    {
+      "id": "A1",
+      "desc": "RTSP port 8654 everywhere (Pi health)",
+      "status": "PASS",
+      "evidence": "health=200 rtspPort=8654 name=Living Room Pi"
+    },
+    {
+      "id": "A2-idle",
+      "desc": "ALSA map: card with vc4-hdmi present for mpv ao",
+      "status": "PASS",
+      "evidence": "card 0: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 Headphones] / card 1: vc4hdmi [vc4-hdmi], device 0: MAI PCM i2s-hifi-0 [MAI PCM i2s-hifi-0] / "
+    },
+    {
+      "id": "T-01",
+      "desc": "wire SDP says PT 96 / MPEG4-GENERIC / AAC-hbr / rtpPort 50002",
+      "status": "PASS",
+      "evidence": "checks={'OPTIONS 200': True, 'm=audio 96': True, 'rtpmap MPEG4-GENERIC': True, 'fmtp aac-hbr': True, 'rtp port 50002': True}; sdp_head=b'RTSP/1.0 200 OK\\r\\nCSeq: 2\\r\\nContent-Type: application/sdp\\r\\nContent-Length: 330\\r\\n\\r\\nv=0\\r\\no=- 0 0 IN IP4 192.168.0.109\\r\\ns=CastPanel Lane B\\r\\ni=laneb\\r\\nc=IN IP4 192.168'"
+    },
+    {
+      "id": "T-03",
+      "desc": "WS schema hello(welcome)/ping/metadata/media_key accepted",
+      "status": "PASS",
+      "evidence": "hello_ok={'type': 'welcome', 'name': 'Living Room Pi', 'state': 'idle'} pong={'type': 'pong'}"
+    },
+    {
+      "id": "T-31",
+      "desc": "WS bad token -> auth_failed/close, no state change",
+      "status": "PASS",
+      "evidence": "replies=[(8, '\\x111unauthorized')]"
+    },
+    {
+      "id": "T-04",
+      "desc": "phone API: no/wrong token 401, stored token 200",
+      "status": "PASS",
+      "evidence": "noauth=401 {'ok': False, 'error': 'unauthorized'} wrong=401 good=200 apiLevel=36"
+    },
+    {
+      "id": "T-07",
+      "desc": "pairing lockout after MAX_ATTEMPTS wrong codes",
+      "status": "PASS",
+      "evidence": "seq=[(401, 'wrong_code', 2), (401, 'wrong_code', 1), (429, 'locked', 60)] correct-during-lock -> 429 locked (note: legit pairing locked ~60s)"
+    },
+    {
+      "id": "T-26a",
+      "desc": "oversize WS frame (>64KB) rejected, receiverd alive",
+      "status": "PASS",
+      "evidence": "rejected=True health=200 idle"
+    },
+    {
+      "id": "T-30",
+      "desc": "logs bounded (no unbounded file; journald caps)",
+      "status": "PASS",
+      "evidence": "180K\t/home/cast/castpanel | Archived and active journals take up 8.1M in the file system."
+    },
+    {
+      "id": "T-26b",
+      "desc": "second RTSP SETUP refused while streaming",
+      "status": "BLOCKED",
+      "evidence": "no live cast (start one, then re-run)"
+    },
+    {
+      "id": "A2-live",
+      "desc": "live audio output proof (mpv props + ALSA RUNNING)",
+      "status": "BLOCKED",
+      "evidence": "no live cast at evidence time"
+    },
+    {
+      "id": "T-15",
+      "desc": "receiverd kill mid-cast -> live drops, real error text",
+      "status": "BLOCKED",
+      "evidence": "no live cast"
+    },
+    {
+      "id": "T-22",
+      "desc": "Wi-Fi drop 10s -> recovery <15s",
+      "status": "BLOCKED",
+      "evidence": "no live cast"
+    },
+    {
+      "id": "T-20",
+      "desc": "silence >2s while capturing stops cast + message",
+      "status": "BLOCKED",
+      "evidence": "manual: pause media during live cast; or CASTPANEL_T20=1"
+    },
+    {
+      "id": "T-21/A4",
+      "desc": "10-min lock + PSS budget (150MB, slope<=0)",
+      "status": "SKIP",
+      "evidence": "set CASTPANEL_T21=1 to run (600s)"
+    },
+    {
+      "id": "T-34",
+      "desc": "2h soak",
+      "status": "SKIP",
+      "evidence": "set CASTPANEL_SOAK=1 (+CASTPANEL_SOAK_SEC) to run"
+    },
+    {
+      "id": "T-13",
+      "desc": "emulator API26/29 install+launch+gate screenshot",
+      "status": "BLOCKED",
+      "evidence": "CASTPANEL_EMU_SERIAL unset (boot AVD via run_all -Emulator; images may still download)"
+    }
+  ]
+}

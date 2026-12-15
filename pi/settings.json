@@ -1,0 +1,7 @@
+{
+  "name": "Living Room Pi",
+  "port": 8787,
+  "rtspPort": 8654,
+  "rtpPort": 50002,
+  "announceUnicastTo": []
+}

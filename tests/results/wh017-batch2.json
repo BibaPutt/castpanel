@@ -1,0 +1,34 @@
+{
+  "E03a": {
+    "verdict": "FAIL",
+    "evidence": "pause->False (16s) play->True (0s) next->False title 'TERE TE'->None; (b) owner physical remote: owner-manual PENDING"
+  },
+  "e10_ws_malformed": {
+    "verdict": "ERROR",
+    "evidence": "ModuleNotFoundError(\"No module named 'websocket'\")"
+  },
+  "e04_recovery": {
+    "verdict": "ERROR",
+    "evidence": "TimeoutError()"
+  },
+  "E08": {
+    "verdict": "BLOCKED",
+    "evidence": "no live cast: live=False casting=True"
+  },
+  "E05": {
+    "verdict": "BLOCKED",
+    "evidence": "no live cast: live=False casting=True"
+  },
+  "E06": {
+    "verdict": "BLOCKED",
+    "evidence": "no live cast: live=False casting=True"
+  },
+  "E11": {
+    "verdict": "BLOCKED",
+    "evidence": "no live cast: live=False casting=True"
+  },
+  "e07_pairing": {
+    "verdict": "ERROR",
+    "evidence": "TimeoutError('timed out')"
+  }
+}

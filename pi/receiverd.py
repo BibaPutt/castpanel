@@ -1,0 +1,3567 @@
+#!/usr/bin/env python3
+"""CastPanel receiverd for Raspberry Pi OS Lite (PLAN.md §8, M1 scope).
+
+One Python process, stdlib only (Pi 3B+ has 1 GB RAM):
+  - mDNS responder for _castpanel._tcp (UDP 5353) so the phone discovers us
+  - HTTP on :8787  POST /pair {code} -> {token}; GET /health
+  - WebSocket control on :8787 /control (hello/token auth, ping/pong, stop)
+  - ONE long-lived mpv (systemd unit castpanel-mpv) owning the TV HDMI,
+    driven over IPC /run/castpanel/mpv.sock (WH021 transitions)
+Pairing: a fresh 6-digit code per boot, shown on the TV idle card;
+3 wrong codes lock pairing for 60 s. The token is generated once and
+persisted next to this script, so it survives restarts/reboots.
+"""
+
+import base64
+import hashlib
+import json
+import math
+import os
+import queue
+import secrets
+import signal
+import shutil
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import threading
+import time
+import zlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+SETTINGS_PATH = os.path.join(BASE_DIR, "settings.json")
+TOKEN_PATH = os.path.join(BASE_DIR, "token.txt")
+STATE_PATH = os.path.join(BASE_DIR, "state.json")
+# WH021: ONE long-lived mpv per boot (systemd unit castpanel-mpv.service,
+# Restart=always), driven only over IPC. Runtime dir is tmpfs
+# /run/castpanel; receiverd never spawns/kills mpv (the session-start
+# kill/respawn was the terminal-flash bug, PLAN section 4.5).
+RUNTIME_DIR = "/run/castpanel"
+MPV_IPC_PATH = os.path.join(RUNTIME_DIR, "mpv.sock")
+LIVE_TS_FIFO = os.path.join(RUNTIME_DIR, "live.ts")
+LIVE_AAC_FIFO = os.path.join(RUNTIME_DIR, "live.aac")
+LIVE_MKV_FIFO = os.path.join(RUNTIME_DIR, "live.mkv")
+# Branded screens (Task 3), generated at boot if missing/stale.
+SCREENS_DIR = "/opt/castpanel"
+IDLE_PNG_PATH = os.path.join(SCREENS_DIR, "idle.png")
+IDLE_ASS_PATH = os.path.join(SCREENS_DIR, "idle.ass")
+CONNECTING_MP4_PATH = os.path.join(SCREENS_DIR, "connecting.mp4")
+NOWPLAYING_PNG_PATH = os.path.join(SCREENS_DIR, "nowplaying.png")
+NOWPLAYING_ASS_PATH = os.path.join(RUNTIME_DIR, "nowplaying.ass")
+SCREENS_META_PATH = os.path.join(SCREENS_DIR, "screens.meta.json")
+REMOTE_KEYS_PATH = "/tmp/castpanel-remote.keys"
+CODE_ROTATION_SECONDS = 120
+
+SERVICE_TYPE = "_castpanel._tcp.local"
+MDNS_GROUP = "224.0.0.251"
+MDNS_PORT = 5353
+LOCK_SECONDS = 60
+MAX_ATTEMPTS = 3
+
+WIDTH, HEIGHT = 1280, 720
+
+
+def log(*args):
+    print("[receiverd]", *args, flush=True)
+
+
+def load_json(path, default):
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return default
+
+
+def save_json(path, data):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh)
+    os.replace(tmp, path)
+
+
+class ReceiverState:
+    """Pairing code, token, lockout — persisted where it must survive."""
+
+    def __init__(self, settings):
+        self.settings = settings
+        self.name = settings.get("name") or "CastPanel Pi"
+        self.port = int(settings.get("port", 8787))
+        self.rtsp_port = int(settings.get("rtspPort", 8654))
+        self.rtp_port = int(settings.get("rtpPort", 50002))
+        self.token = self._load_or_make_token()
+        state = load_json(STATE_PATH, {})
+        self.pair_code = "%06d" % secrets.randbelow(1000000)
+        self.attempts = int(state.get("attempts", 0))
+        self.lock_until = float(state.get("lock_until", 0))
+        self.paired = bool(state.get("paired", False))
+        self._save()
+        self._write_code_file()
+        log("pairing code for this boot:", self.pair_code)
+        # M2 runtime state (not persisted)
+        self.casting = False
+        self.cast_meta = {}
+        self.ws_sender = None
+        self.session_sample_rate = 48000
+        # Optional routed-setup discovery: phone IPs to unicast-announce to
+        # (settings.json "announceUnicastTo"). Empty = multicast only.
+        self.announce_unicast_to = [str(x) for x in settings.get("announceUnicastTo", [])]
+        self.audio_frames = 0
+        self.audio_pipe_logged = False
+        self.last_frame_ts = 0.0
+        self.rtsp_owner = None
+        self.rtp_stop_evt = None
+        self.rtsp_conn = None  # live RTSP TCP conn of the owning handler
+        # Lane C runtime state (WH020)
+        self.video_frames = 0
+        self.video_active = False
+        self.video_sps_b64 = ""
+        self.video_pps_b64 = ""
+        self.session_media = "a"
+        self.session_tracks = set()   # RTSP track ids in the live session
+        self.tracks_looping = set()   # tracks with a running RTP loop
+        self.audio_level = 0.0        # EMA of AAC frame energy (now-playing EQ)
+        self.art_path = None          # decoded artwork jpeg (now-playing card)
+        self.card_jpeg = None         # encoded card frame for live.mkv video track
+        self.meta_wall = 0.0          # time.time() of the last metadata msg
+        self.audio_delay_ms = 350     # audio presentation delay vs video (A/V sync):
+                                      # video reaches the screen a full encode +
+                                      # decode + TS-buffer pipeline later than audio
+                                      # capture, so audio is held back to land with
+                                      # the picture instead of leading it.
+        # Lane AF-2 (link casting): phone-resolved direct stream URL.
+        self.link_active = False
+        self.link_title = ""
+        self.link_skip = []  # [(start,end)] SponsorBlock-style segments
+        # WH024 watch mode: ABR-lite ladder + resume bookkeeping.
+        self.watch_rung = ""          # 480p|720p|1080p ("" = not watch)
+        self.watch_target_bps = 0     # picked stream bitrate (ABR yardstick)
+        self.watch_position = 0.0     # last time-pos seen by the watcher
+        self.watch_started = False    # playback reached for this load
+        self.watch_climbed_1080 = False
+        self.watch_last_switch = 0.0
+        self.watch_reresolve_attempts = 0
+        self.watch_throttled = None   # last get_throttled parse (0 = clean)
+        self.watch_throttled_at = 0.0
+        self.link_duration = 0.0      # duration of the current link load
+        # WH021 single-mpv runtime state + Task-4 measurement counters.
+        self.screen = "boot"  # boot|idle|connecting|playing|audio|link
+        self.session_gen = 0  # bumped per session start/stop (writer guard)
+        self.live_queue = None
+        self.live_started = False
+        self.rtp_stats = {"vPackets": 0, "vLost": 0, "vGapEvents": 0,
+                          "vDroppedAu": 0, "aPackets": 0, "aLost": 0,
+                          "vIdr": 0, "pushMs": 0}
+        self.mpv_pid = 0
+        self.mpv_up = False
+
+    def _write_code_file(self):
+        # Convenience copy for headless debugging over SSH (the TV shows it too).
+        with open(os.path.join(BASE_DIR, "pair-code.txt"), "w", encoding="utf-8") as fh:
+            fh.write(self.pair_code + "\n")
+        os.chmod(os.path.join(BASE_DIR, "pair-code.txt"), 0o600)
+
+    def rotate_code(self):
+        """M2: fresh pair code every CODE_ROTATION_SECONDS (attempts reset)."""
+        self.pair_code = "%06d" % secrets.randbelow(1000000)
+        self.attempts = 0
+        self._save()
+        self._write_code_file()
+        log("pairing code rotated")
+        if not self.casting and not self.link_active:
+            show_pairing_text()  # WH021: text only, never reload idle.png
+
+    def unpair(self):
+        """M2: phone-initiated unpair — rotate token, clear paired state."""
+        self.token = secrets.token_hex(32)
+        with open(TOKEN_PATH, "w", encoding="utf-8") as fh:
+            fh.write(self.token + "\n")
+        os.chmod(TOKEN_PATH, 0o600)
+        self.paired = False
+        self.attempts = 0
+        self._save()
+        log("unpaired by phone (token rotated)")
+
+    def _load_or_make_token(self):
+        try:
+            with open(TOKEN_PATH, "r", encoding="utf-8") as fh:
+                token = fh.read().strip()
+            if token:
+                return token
+        except OSError:
+            pass
+        token = secrets.token_hex(32)
+        with open(TOKEN_PATH, "w", encoding="utf-8") as fh:
+            fh.write(token + "\n")
+        os.chmod(TOKEN_PATH, 0o600)
+        log("generated new pairing token (persisted)")
+        return token
+
+    def _save(self):
+        save_json(STATE_PATH, {
+            "attempts": self.attempts,
+            "lock_until": self.lock_until,
+            "paired": self.paired,
+        })
+
+    def locked_for(self):
+        remaining = self.lock_until - time.time()
+        return max(0, int(remaining + 0.999)) if remaining > 0 else 0
+
+    def check_code(self, code):
+        """Returns (http_status, payload_dict)."""
+        locked = self.locked_for()
+        if locked:
+            return 429, {"error": "locked", "retryAfterSec": locked}
+        if code == self.pair_code:
+            self.attempts = 0
+            self.paired = True
+            self._save()
+            log("paired with a phone (code accepted)")
+            on_paired_change()
+            return 200, {"token": self.token}
+        self.attempts += 1
+        if self.attempts >= MAX_ATTEMPTS:
+            self.attempts = 0
+            self.lock_until = time.time() + LOCK_SECONDS
+            self._save()
+            log("pairing locked for %ss after %d wrong codes" % (LOCK_SECONDS, MAX_ATTEMPTS))
+            return 429, {"error": "locked", "retryAfterSec": LOCK_SECONDS}
+        self._save()
+        left = MAX_ATTEMPTS - self.attempts
+        log("wrong pairing code (%d attempt(s) left)" % left)
+        return 401, {"error": "wrong_code", "attemptsLeft": left}
+
+    def check_token(self, token):
+        return bool(token) and secrets.compare_digest(token, self.token)
+
+
+STATE = None  # set in main()
+CAST_LOCK = threading.Lock()
+# WH021: mpv is owned by its own systemd unit. receiverd sends IPC
+# transitions only and watches IPC health (crash -> unit respawn ->
+# health loop re-applies idle, T06).
+MPV_TRANSITION_LOCK = threading.Lock()
+
+
+# ---------------------------------------------------------------- WH021: branded screens + ONE-mpv transitions
+
+_SCREEN_FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+
+
+def _ffmpeg(*args):
+    try:
+        r = subprocess.run(["ffmpeg", "-nostdin", "-y"] + list(args),
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=60)
+        return r.returncode == 0
+    except Exception as exc:
+        log("ffmpeg failed:", exc)
+        return False
+
+
+# --- classic idle/pairing card (owner-restored: this exact screen
+# --- is the pre-WH021 pairing screen the owner approved; do not
+# --- redesign it. Gradient background + ASS overlay with the code.)
+
+def _png_bytes(width, height, rows):
+    def chunk(tag, data):
+        out = tag + data
+        return struct.pack(">I", len(data)) + out + struct.pack(">I", zlib.crc32(out) & 0xFFFFFFFF)
+
+    raw = b"".join(b"\x00" + row for row in rows)
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+            + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
+
+
+def render_idle_png(path):
+    """Dark gradient + two soft accent blobs (matches the phone backdrop).
+    Rendered at half size; mpv upscales it fullscreen (soft art anyway)
+    which keeps first-boot generation to a couple of seconds in pure
+    Python on the Pi 3B+."""
+    width, height = WIDTH // 2, HEIGHT // 2
+    blobs = [(160, 100, 190, (122, 30, 43)), (490, 260, 210, (30, 58, 95))]
+    rows = []
+    for y in range(height):
+        row = bytearray()
+        t = y / (height - 1)
+        base = (13 + int(10 * t), 13 + int(11 * t), 15 + int(19 * t))
+        for x in range(width):
+            r, g, b = base
+            for cx, cy, radius, (br, bg, bb) in blobs:
+                dx = (x - cx) / radius
+                dy = (y - cy) / radius
+                d2 = dx * dx + dy * dy
+                if d2 < 1.0:
+                    w = (1.0 - d2) ** 2 * 0.55
+                    r = int(r + (br - r) * w)
+                    g = int(g + (bg - g) * w)
+                    b = int(b + (bb - b) * w)
+            row += bytes((r, g, b))
+        rows.append(bytes(row))
+    with open(path, "wb") as fh:
+        fh.write(_png_bytes(width, height, rows))
+    log("rendered idle card background:", path)
+
+
+def render_idle_ass(path, state):
+    # The code stays on screen all boot (a second phone may pair later);
+    # the sub-line just reflects whether any phone has paired yet.
+    sub = ("Paired \u00b7 this code also pairs a new phone" if state.paired
+           else "Enter this code in CastPanel to pair")
+    middle = (state.pair_code, sub)
+    content = """[Script Info]
+ScriptType: v4.00+
+PlayResX: 1280
+PlayResY: 720
+ScaledBorderAndShadow: no
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Top,DejaVu Sans,40,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,0,0,8,40,40,70,1
+Style: Sub,DejaVu Sans,32,&H00AAAAAA,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,8,40,40,140,1
+Style: Big,DejaVu Sans,120,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,6,0,1,0,0,5,40,40,0,1
+Style: Small,DejaVu Sans,30,&H00888888,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,2,40,40,60,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,9:59:59.00,Top,,0,0,0,,CASTPANEL
+Dialogue: 0,0:00:00.00,9:59:59.00,Sub,,0,0,0,,%s
+Dialogue: 0,0:00:00.00,9:59:59.00,Big,,0,0,0,,%s
+Dialogue: 0,0:00:00.00,9:59:59.00,Small,,0,0,0,,%s
+""" % (state.name, middle[0], middle[1])
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(content)
+
+
+def ensure_screens():
+    """Branded TV screens, generated at boot if missing/stale (WH021
+    Task 3). ffmpeg runs ONLY here at boot — never during a session.
+    idle.png is the owner's classic pairing-card background (pure-
+    Python gradient, render_idle_png); the pairing code lives in the
+    idle.ass subtitle overlay (render_idle_ass), NOT baked into the
+    png — code rotation only rewrites the .ass + sub-reload."""
+    try:
+        os.makedirs(SCREENS_DIR, exist_ok=True)
+    except OSError as exc:
+        log("screens dir create failed:", exc)
+        return
+    meta = load_json(SCREENS_META_PATH, {})
+    want = {"name": STATE.name, "ip": primary_ip(), "v": "owner-classic-1"}
+    have = all(os.path.exists(p) for p in
+               (IDLE_PNG_PATH, CONNECTING_MP4_PATH, NOWPLAYING_PNG_PATH))
+    if have and meta.get("name") == want["name"] and meta.get("ip") == want["ip"] and meta.get("v") == want["v"]:
+        return
+    log("generating TV screens (name=%r ip=%s)" % (want["name"], want["ip"]))
+    name = str(want["name"]).replace("'", "").replace(":", "")[:48]
+    ip = want["ip"]
+    font = _SCREEN_FONT
+    bg = "color=c=0x0d0d12:s=1920x1080"
+    try:
+        render_idle_png(IDLE_PNG_PATH)
+    except Exception as exc:
+        log("idle.png generation FAILED:", exc)
+    ok = _ffmpeg("-f", "lavfi", "-i", "color=c=0x0d0d12:s=1280x720:r=15",
+                 "-t", "2",
+                 "-vf", "drawtext=fontfile=%s:text='Connecting...':x=(w-text_w)/2:y=(h-text_h)/2:fontsize=64:fontcolor=white" % font,
+                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                 "-pix_fmt", "yuv420p", CONNECTING_MP4_PATH)
+    if not ok:
+        log("connecting.mp4 generation FAILED")
+    ok = _ffmpeg("-f", "lavfi", "-i", bg, "-frames:v", "1",
+                 "-vf",
+                 "drawtext=fontfile=%s:text='CASTPANEL':x=64:y=48:fontsize=44:fontcolor=0x8a93a6,"
+                 "drawtext=fontfile=%s:text='Now Playing':x=(w-text_w)/2:y=430:fontsize=84:fontcolor=white,"
+                 "drawtext=fontfile=%s:text='%s':x=(w-text_w)/2:y=580:fontsize=48:fontcolor=0x9fb4d8"
+                 % (font, font, font, name),
+                 NOWPLAYING_PNG_PATH)
+    if not ok:
+        log("nowplaying.png generation FAILED")
+    save_json(SCREENS_META_PATH, want)
+
+
+def ensure_runtime_dirs():
+    try:
+        os.makedirs(RUNTIME_DIR, exist_ok=True)
+    except OSError as exc:
+        log("runtime dir create failed:", exc)
+    for fifo in (LIVE_TS_FIFO, LIVE_AAC_FIFO, LIVE_MKV_FIFO):
+        # Create-if-missing only (never unlink live FIFOs: a writer may
+        # hold them; /run is tmpfs so stale FIFOs cannot survive boot).
+        try:
+            if os.path.exists(fifo) and not stat.S_ISFIFO(os.lstat(fifo).st_mode):
+                os.unlink(fifo)
+            if not os.path.exists(fifo):
+                os.mkfifo(fifo)
+        except OSError as exc:
+            log("fifo create failed (%s):" % fifo, exc)
+
+
+def mpv_ipc(path, command, reply=False):
+    """Send one mpv IPC JSON command; optionally read a reply line."""
+    sock = None
+    try:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(2)
+        sock.connect(path)
+        sock.sendall((json.dumps({"command": command}) + "\n").encode("utf-8"))
+        if reply:
+            data = sock.recv(65536)
+            return data.decode("utf-8", "replace")
+        return True
+    except Exception:
+        return False  # IPC must never kill RTSP/WS threads (mpv may be restarting)
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+
+# --- mpv IPC against THE one mpv (receiverd never spawns/kills it) ---
+
+def _mpv_cmd(*command):
+    return mpv_ipc(MPV_IPC_PATH, list(command))
+
+
+def _mpv_get(prop):
+    # Read lines until the reply (request_id present): during loads
+    # mpv interleaves event lines on the socket; a single-recv
+    # json.loads of the whole buffer then fails and time-pos reads
+    # as missing for the full deadline (link_unplayable bug, owner
+    # field report 2026-12-15: video actually playing, ack timed out).
+    sock = None
+    try:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(3)
+        sock.connect(MPV_IPC_PATH)
+        sock.sendall((json.dumps({"command": ["get_property", prop]}) + "\n").encode("utf-8"))
+        buf = b""
+        for _ in range(16):
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+            for line in buf.split(b"\n"):
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line.decode("utf-8", "replace"))
+                except Exception:
+                    continue
+                if "request_id" in obj:
+                    return obj.get("data")
+        return None
+    except Exception:
+        return None
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+
+def mpv_loadfile(path, options=None):
+    # WH021 fix (field-proven 2026-12-15): mpv 0.40 REJECTS the IPC
+    # loadfile options dict ("argument index has incompatible type")
+    # and send-only ok=True hid it — live.ts never loaded, TV stayed
+    # on the idle card / dropped to console. Loadfiles therefore
+    # carry NO dict (set_property before loading instead), and this
+    # helper reads the reply so ok= is honest.
+    cmd = ["loadfile", path, "replace"]
+    if options:
+        cmd.append(options)
+    # Read lines until the reply (request_id present): during rapid
+    # transitions mpv interleaves event lines on the same socket and
+    # a single recv can land on an event (false REJECTED seen
+    # 2026-12-15 while the loadfile actually succeeded).
+    err = None
+    sock = None
+    try:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(3)
+        sock.connect(MPV_IPC_PATH)
+        sock.sendall((json.dumps({"command": cmd}) + "\n").encode("utf-8"))
+        buf = b""
+        for _ in range(16):
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+            done = False
+            for line in buf.split(b"\n"):
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line.decode("utf-8", "replace"))
+                except Exception:
+                    continue
+                if "request_id" in obj:
+                    err = obj.get("error", "?")
+                    done = True
+                    break
+            if done:
+                break
+    except Exception as exc:
+        log("mpv loadfile %s IPC failed:" % path, exc)
+        return False
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
+    if err is None:
+        log("mpv loadfile %s: no IPC reply" % path)
+        return False
+    if err != "success":
+        log("mpv loadfile %s REJECTED: %s" % (path, err))
+        return False
+    return True
+
+
+def show_osd_text(text, duration_ms=5000):
+    return _mpv_cmd("show-text", text, int(duration_ms))
+
+
+def show_pairing_text():
+    """Pairing code on the classic idle card (owner-restored): rewrite
+    idle.ass (CASTPANEL / name / BIG code / status line) and
+    sub-reload it in the one mpv. WH021's OSD show-text version looked
+    wrong next to the old screen and the idle loadfile that carried
+    it dropped the plane to the kernel console (terminal flash at
+    cast start — owner-reported). The .ass overlay IS the pairing
+    screen; never replace it with OSD text again."""
+    if STATE is None:
+        return
+    try:
+        render_idle_ass(IDLE_ASS_PATH, STATE)
+    except Exception as exc:
+        log("idle.ass render failed:", exc)
+        return
+    if STATE.screen == "idle":
+        _mpv_cmd("sub-reload")
+
+
+def _set_loop(loop):
+    _mpv_cmd("set_property", "loop-file", "inf" if loop else "no")
+
+
+def _stats_cmd(on):
+    # Debug stats overlay (castpanel-stats.lua): on during link playback
+    # only (owner-requested visualization), off on every other screen.
+    _mpv_cmd("script-binding", "castpanel-stats-on" if on else "castpanel-stats-off")
+
+
+def to_idle(reason):
+    """Loadfile the idle card in the SAME mpv (no restart, no flash).
+    Replacing the file also drops any audio-add'ed FIFO tracks."""
+    with MPV_TRANSITION_LOCK:
+        _mpv_cmd("set_property", "pause", False)
+        _mpv_cmd("set_property", "speed", 1)
+        _set_loop(True)
+        try:
+            render_idle_ass(IDLE_ASS_PATH, STATE)
+        except Exception:
+            pass
+        # No loadfile options dict: mpv rejected {image-display-duration}
+        # ("argument index has incompatible type") leaving the vo plane
+        # unowned -> kernel console (terminal) visible on TV. The unit
+        # already passes --image-display-duration=inf.
+        _clear_audio_files()
+        _mpv_cmd("set_property", "demuxer-lavf-o", "")
+        _mpv_cmd("set_property", "demuxer-lavf-format", "")
+        ok = mpv_loadfile(IDLE_PNG_PATH)
+        if ok:
+            _mpv_cmd("sub-add", IDLE_ASS_PATH, "select")
+        # WH024: never let watch-mode cache props leak into transitions.
+        _mpv_cmd("set_property", "cache-pause", "no")
+        _mpv_cmd("set_property", "cache-pause-initial", "no")
+        _watch_lua_end()
+        _stats_cmd(False)
+        STATE.screen = "idle"
+        log("mpv -> idle (%s) ok=%s" % (reason, ok))
+
+
+def to_connecting(reason):
+    with MPV_TRANSITION_LOCK:
+        _mpv_cmd("set_property", "pause", False)
+        _mpv_cmd("set_property", "speed", 1)
+        _set_loop(True)
+        _clear_audio_files()
+        _mpv_cmd("set_property", "demuxer-lavf-o", "")
+        _mpv_cmd("set_property", "demuxer-lavf-format", "")
+        _mpv_cmd("set_property", "cache-pause", "no")
+        _mpv_cmd("set_property", "cache-pause-initial", "no")
+        ok = mpv_loadfile(CONNECTING_MP4_PATH)
+        STATE.screen = "connecting"
+        log("mpv -> connecting (%s) ok=%s" % (reason, ok))
+    show_osd_text("Connecting...", 5000)
+
+
+def to_live_video():
+    """First muxer bytes -> live.ts. The connecting->live gap is the
+    demuxer probe on PAT/PMT+first PES (<300 ms target; Task 4)."""
+    with MPV_TRANSITION_LOCK:
+        _mpv_cmd("set_property", "pause", False)
+        _mpv_cmd("set_property", "speed", 1)
+        _set_loop(False)
+        _mpv_cmd("set_property", "demuxer-lavf-format", "mpegts")
+        _mpv_cmd("set_property", "demuxer-lavf-o",
+                 "probesize=32768,analyzeduration=100000")
+        _clear_audio_files()
+        _mpv_cmd("set_property", "cache", "no")
+        _mpv_cmd("set_property", "cache-pause", "no")
+        _mpv_cmd("set_property", "cache-secs", "40")
+        _mpv_cmd("set_property", "demuxer-readahead-secs", "0")
+        # WH024: restore the mirror caps after any watch session.
+        _mpv_cmd("set_property", "cache-pause-initial", "no")
+        _mpv_cmd("set_property", "demuxer-max-bytes", "16MiB")
+        _mpv_cmd("set_property", "demuxer-max-back-bytes", "16MiB")
+        ok = mpv_loadfile(LIVE_TS_FIFO)
+        _stats_cmd(False)
+        STATE.screen = "playing"
+        log("mpv -> live.ts ok=%s" % ok)
+    meta = STATE.cast_meta or {}
+    who = meta.get("app") or meta.get("title") or "phone"
+    show_osd_text("Casting from %s" % who, 5000)
+
+
+def _np_ms_text(ms):
+    ms = max(0, int(ms or 0))
+    s = ms // 1000
+    return "%d:%02d" % (s // 60, s % 60)
+
+
+def _np_position_ms():
+    meta = STATE.cast_meta or {}
+    pos = int(meta.get("positionMs") or 0)
+    if meta.get("playing") and STATE.meta_wall:
+        pos += int((time.time() - STATE.meta_wall) * 1000)
+    dur = int(meta.get("durationMs") or 0)
+    return (min(pos, dur) if dur else pos), dur
+
+
+def _np_rect(x, y, w, h, color):
+    return ("{\\p1\\1c&H%s&}m %d %d l %d %d l %d %d l %d %d{\\p0}"
+            % (color, x, y + h, x + w, y + h, x + w, y, x, y))
+
+
+def render_nowplaying_ass():
+    """Dynamic overlay for the audio screen: progress timeline + EQ bars
+    from the live audio level. Rewritten atomically; the tick loop
+    removes the old sub track and re-adds this file (mpv has no
+    subtitle reload)."""
+    pos, dur = _np_position_ms()
+    frac = (pos / dur) if dur > 0 else 0.0
+    lvl = STATE.audio_level
+    t = time.time()
+    ev = []
+    for i in range(7):
+        h = int(26 + lvl * 210 * (0.55 + 0.45 * abs(math.sin(t * 2.6 + i * 1.13))))
+        ev.append(_np_rect(1290 + i * 78, 860 - h, 46, h,
+                           "2E9BE6" if i % 2 else "8AD4FF"))
+    bw = 1600
+    ev.append(_np_rect(160, 946, bw, 10, "3A4356"))
+    if frac > 0:
+        ev.append(_np_rect(160, 946, max(10, int(bw * frac)), 10, "66C2FF"))
+        ev.append(_np_rect(160 + int(bw * frac) - 9, 939, 18, 24, "FFFFFF"))
+    ev.append("{\\1c&HC9D4E8&\\fs=30\\pos(160,905)}%s" % _np_ms_text(pos))
+    if dur:
+        ev.append("{\\1c&H8A93A6&\\fs=30\\pos(1760,905)\\an9}%s" % _np_ms_text(dur))
+    if not (STATE.cast_meta or {}).get("playing"):
+        ev.append("{\\1c&HFFC266&\\fs=34\\pos(1760,150)\\an9}PAUSED")
+    head = ("[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n"
+            "WrapStyle: 2\nScaledBorderAndShadow: yes\n\n"
+            "[V4+ Styles]\n"
+            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour,"
+            " OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut,"
+            " ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow,"
+            " Alignment, MarginL, MarginR, MarginV, Encoding\n"
+            "Style: NP,DejaVu Sans,30,&H00C9D4E8,&H000000FF,&H00000000,&H64000000,"
+            "-1,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1\n\n"
+            "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR,"
+            " MarginV, Effect, Text\n")
+    lines = "".join("Dialogue: 0,0:00:00.00,0:59:59.00,NP,,0,0,0,,%s\n" % e for e in ev)
+    tmp = NOWPLAYING_ASS_PATH + ".tmp"
+    try:
+        with open(tmp, "w") as fh:
+            fh.write(head + lines)
+        os.replace(tmp, NOWPLAYING_ASS_PATH)
+    except OSError as exc:
+        log("nowplaying.ass write failed:", exc)
+
+
+def _np_write_text(name, text):
+    path = os.path.join(SCREENS_DIR, name)
+    try:
+        with open(path, "w") as fh:
+            fh.write((text or "")[:80])
+        return path
+    except OSError:
+        return None
+
+
+def _art_dominant(path):
+    """Dominant artwork colour (own RGB555 histogram over a 112x112
+    thumbnail; near-black/near-white buckets ignored when others exist).
+    Returns (r, g, b) 0-255 or None. TV colours follow the sleeve, like
+    the tablet app's artwork-driven theming (technique reimplemented,
+    no code copied)."""
+    try:
+        raw = subprocess.run(
+            ["ffmpeg", "-v", "error", "-i", path,
+             "-vf", "scale=112:112:force_original_aspect_ratio=increase,crop=112:112",
+             "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+            capture_output=True, timeout=20).stdout
+    except Exception:
+        return None
+    if len(raw) < 112 * 112 * 3:
+        return None
+    counts = {}
+    for i in range(0, len(raw) - 2, 3):
+        key = (raw[i] >> 3, raw[i + 1] >> 3, raw[i + 2] >> 3)
+        counts[key] = counts.get(key, 0) + 1
+    if not counts:
+        return None
+    def usable(k):
+        return not (k[0] <= 2 and k[1] <= 2 and k[2] <= 2) and not (k[0] >= 29 and k[1] >= 29 and k[2] >= 29)
+    pool = [k for k in counts if usable(k)] or list(counts)
+    best = max(pool, key=lambda k: counts[k])
+    return tuple((v << 3) | 4 for v in best)
+
+
+def _np_versioned_copy():
+    """Copy the freshly rendered card to a unique filename. mpv does not
+    reliably re-open the SAME image path on loadfile-replace (field:
+    track change rendered a new png but the TV kept the old sleeve) —
+    a fresh path forces a real reload."""
+    dest = os.path.join(SCREENS_DIR, "nowplaying-v%d.png" % int(time.time() * 1000))
+    try:
+        shutil.copyfile(NOWPLAYING_PNG_PATH, dest)
+    except OSError as exc:
+        log("nowplaying versioned copy failed:", exc)
+        return None
+    try:
+        old = sorted((os.path.join(SCREENS_DIR, f) for f in os.listdir(SCREENS_DIR)
+                      if f.startswith("nowplaying-v")),
+                     key=os.path.getmtime)
+        for stale in old[:-2]:
+            os.unlink(stale)
+    except OSError:
+        pass
+    return dest
+
+
+def _thumb_mask_path():
+    """Rounded-corner alpha mask (640x640), generated once and cached.
+    320px signed-distance edge with a 2px ramp, lanczos-upscaled —
+    smooth anti-aliased corners (a hard mask scaled bicubic looked
+    blurry/fringed, owner field report). Radius 40px at 640."""
+    path = os.path.join(SCREENS_DIR, "thumbmask.png")
+    if os.path.exists(path):
+        return path
+    sdf = ("clip((0.5-(sqrt(pow(max(abs(X-159.5)-140,0),2)"
+           "+pow(max(abs(Y-159.5)-140,0),2))"
+           "+min(max(abs(X-159.5)-140,abs(Y-159.5)-140),0)-20)/2)*255,0,255)")
+    ok = _ffmpeg("-f", "lavfi", "-i", "color=c=white:s=320x320",
+                 "-vf", "format=gray,geq=lum='" + sdf + "',scale=640:640:flags=lanczos",
+                 "-frames:v", "1", path)
+    return path if ok else None
+
+
+def _ellipsize(s, limit):
+    """Truncate to limit chars, ending with '...' (owner: long
+    titles/names must show ... in the end, not a hard mid-word cut)."""
+    s = (s or "").strip()
+    if len(s) > limit:
+        return s[:max(0, limit - 3)].rstrip() + "..."
+    return s
+
+
+def render_nowplaying_card():
+    """Static card mirroring the tablet app: artwork-derived blurred
+    backdrop, big artwork left, label/title/artist right. No timeline,
+    no numbers, no animated strips — regenerated once per track.
+    Returns True on success; caller falls back to the shipped png."""
+    meta = STATE.cast_meta or {}
+    font = _SCREEN_FONT
+    title = _ellipsize(meta.get("title") or "Unknown title", 26)
+    artist = _ellipsize(meta.get("artist") or "", 36)
+    album = _ellipsize(meta.get("album") or "", 40)
+    if album in (title, artist):
+        album = ""
+    label = _ellipsize(meta.get("app") or "Now Playing", 48)
+    dom = None
+    label_color = "white@0.7"
+    if STATE.art_path and os.path.exists(STATE.art_path):
+        dom = _art_dominant(STATE.art_path)
+        if dom:
+            # accent = sleeve colour lifted toward white for legibility
+            label_color = "0x%02x%02x%02x" % tuple(int(c + (255 - c) * 0.55) for c in dom)
+    parts = []
+    f_title = _np_write_text(".np_title.txt", title)
+    if not f_title:
+        return False
+    # Tablet (BitChord) layout, static by design: small source label,
+    # big title, artist under it. No timeline, no numbers, no strips —
+    # a still card never blinks; track changes re-render once.
+    f_label = _np_write_text(".np_label.txt", label)
+    if f_label:
+        parts.append("drawtext=fontfile=%s:textfile=%s:x=980:y=348:fontsize=30:fontcolor=%s" % (font, f_label, label_color))
+    parts.append("drawtext=fontfile=%s:textfile=%s:x=980:y=398:fontsize=62:fontcolor=white" % (font, f_title))
+    if artist:
+        f_artist = _np_write_text(".np_artist.txt", artist)
+        if f_artist:
+            parts.append("drawtext=fontfile=%s:textfile=%s:x=980:y=492:fontsize=40:fontcolor=white@0.65" % (font, f_artist))
+    if album:
+        f_album = _np_write_text(".np_album.txt", album)
+        if f_album:
+            parts.append("drawtext=fontfile=%s:textfile=%s:x=980:y=552:fontsize=34:fontcolor=white@0.45" % (font, f_album))
+    filt = ",".join(parts)
+    if STATE.art_path and os.path.exists(STATE.art_path):
+        # Background = the artwork itself, blown up soft and darkened —
+        # the tablet app's look: the whole screen takes the art's mood.
+        # Background: the sleeve heavily Gaussian-blurred and darkened
+        # (subtle colour wash, like the tablet player). Thumbnail:
+        # rounded corners from a cached SDF alpha mask (smooth AA edge).
+        chain = "[bg]"
+        if dom:
+            chain += ("drawbox=x=0:y=0:w=1920:h=1080:color=0x%02x%02x%02x@0.12[bgt];[bgt]"
+                      % dom)
+        mask_path = _thumb_mask_path()
+        art_chain = ("[a2]scale=640:640:force_original_aspect_ratio=increase,"
+                     "crop=640:640,format=rgba[art];")
+        thumb_src = "[art]"
+        if mask_path:
+            art_chain += "[1:v]format=gray[mask];[art][mask]alphamerge[art2];"
+            thumb_src = "[art2]"
+        graph = ("[0:v]split=2[a1][a2];"
+                 "[a1]scale=640:360:force_original_aspect_ratio=increase,crop=640:360,"
+                 "gblur=sigma=30,scale=1920:1080,eq=brightness=-0.45:saturation=0.85[bg];"
+                 + art_chain
+                 + chain + thumb_src + "overlay=170:220[v];[v]" + filt)
+        args = ["-i", STATE.art_path]
+        if mask_path:
+            args += ["-i", mask_path]
+        args += ["-filter_complex", graph, "-frames:v", "1", NOWPLAYING_PNG_PATH]
+        ok = _ffmpeg(*args)
+    else:
+        letter = (title[:1].upper() or "?")
+        extra = []
+        f_letter = _np_write_text(".np_letter.txt", letter)
+        if f_letter:
+            extra.append("drawtext=fontfile=%s:textfile=%s:x=300:y=310:fontsize=340:fontcolor=white@0.45" % (font, f_letter))
+        filt2 = ",".join(extra + [filt])
+        ok = _ffmpeg("-f", "lavfi", "-i", "color=c=0x0d0d12:s=1920x1080",
+                     "-vf", filt2, "-frames:v", "1", NOWPLAYING_PNG_PATH)
+    if ok:
+        log("nowplaying card rendered (title=%r art=%s)" % (title, bool(STATE.art_path)))
+        return _np_versioned_copy() or NOWPLAYING_PNG_PATH
+    return False
+
+
+def _np_refresh_sub():
+    render_nowplaying_ass()
+    tracks = _mpv_get("track-list") or []
+    for tr in tracks:
+        if isinstance(tr, dict) and tr.get("type") == "sub" and tr.get("id") is not None:
+            _mpv_cmd("sub-remove", tr.get("id"))
+    _mpv_cmd("sub-add", NOWPLAYING_ASS_PATH, "select")
+
+
+def _nowplaying_tick_loop(gen):
+    fails = 0
+    while STATE.session_gen == gen and STATE.screen == "audio":
+        try:
+            _np_refresh_sub()
+            fails = 0
+        except Exception as exc:
+            fails += 1
+            if fails == 1:
+                log("nowplaying ASS tick failed:", exc)
+        time.sleep(0.5)
+
+
+def _audio_selected():
+    tl = _mpv_get("track-list")
+    if not isinstance(tl, list):
+        return False
+    return any(isinstance(t, dict) and t.get("type") == "audio"
+               and t.get("selected") for t in tl)
+
+
+def _clear_audio_files():
+    """Detach the persistent FIFO audio-files attach (idle /
+    connecting / live.ts / link screens must never inherit it)."""
+    _mpv_cmd("set_property", "audio-files", [])
+
+
+def _wait_audio_selected(timeout_s=2.0):
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if _audio_selected():
+            return True
+        time.sleep(0.15)
+    return False
+
+
+def _audio_add_retry(path):
+    """mpv audio-add of the AAC FIFO with verify+retry. Field root
+    cause (2026-12-15): an audio-add issued right after loadfile is
+    accepted and `aid` briefly reports the new id, but the pending
+    stream open is cancelled as the load settles — track vanishes,
+    aid=False, writer never rendezvous (no 'live writer open' log),
+    TV silent while frames flowed. Ground truth is track-list: a
+    SELECTED audio track. Re-add until that holds (manual add on
+    the settled player works instantly)."""
+    for _ in range(20):
+        _mpv_cmd("audio-add", path, "select")
+        time.sleep(0.4)
+        if _audio_selected():
+            return True
+        time.sleep(0.1)
+    log("audio-add retry exhausted (%s); no selected audio track" % path)
+    return False
+
+
+def _card_jpeg_bytes(png_path):
+    """JPEG encode of the 1080p card for the Matroska video track."""
+    jpg = os.path.join(SCREENS_DIR, "nowplaying.jpg")
+    try:
+        if _ffmpeg("-i", png_path, "-q:v", "4", "-frames:v", "1", jpg):
+            with open(jpg, "rb") as fh:
+                return fh.read()
+    except OSError as exc:
+        log("card jpeg failed:", exc)
+    return None
+
+
+def _card_h264_au(jpeg_bytes):
+    """JPEG card -> one H.264 Annex-B access unit (SPS/PPS+IDR)
+    for the TS video track. ffmpeg libx264 ultrafast still;
+    ~2.6 s on the throttled Pi — audio never waits on this
+    (runs on the metadata/render thread, writer untouched)."""
+    if not jpeg_bytes:
+        return None
+    try:
+        import subprocess
+        proc = subprocess.run(
+            ["ffmpeg", "-v", "error", "-i", "pipe:0", "-frames:v", "1",
+             "-c:v", "libx264", "-preset", "ultrafast",
+             "-tune", "stillimage", "-pix_fmt", "yuv420p",
+             "-f", "h264", "pipe:1"],
+            input=jpeg_bytes, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, timeout=15)
+        au = proc.stdout or b""
+        if au[:4] == b"\x00\x00\x00\x01" or au[:3] == b"\x00\x00\x01":
+            return au
+        log("card h264 encode produced no AU (rc=%s, %d bytes)"
+            % (proc.returncode, len(au)))
+        return None
+    except Exception as exc:
+        log("card h264 encode failed:", exc)
+        return None
+
+
+def _split_aus(data):
+    """Split an Annex-B H.264 stream into access units at AUD
+    NALs (x264 emits one AUD per frame). Falls back to the whole
+    buffer as a single AU when no AUDs are found."""
+    if not data:
+        return []
+    marker = bytes((0, 0, 0, 1, 9))
+    bounds = []
+    i = 0
+    while True:
+        j = data.find(marker, i)
+        if j < 0:
+            break
+        bounds.append(j)
+        i = j + 5
+    if len(bounds) < 2:
+        return [data]
+    aus = []
+    for k, start in enumerate(bounds):
+        end = bounds[k + 1] if k + 1 < len(bounds) else len(data)
+        aus.append(data[start:end])
+    return aus
+
+
+def _card_h264_segment(jpeg_bytes, fps, count):
+    """JPEG card -> list of H.264 AUs: [IDR, P, P, ...] (the same
+    still at fps for count frames). Keepalive repeats the tiny
+    P frames instead of full IDRs: mpv stalls/jump-cuts on sparse
+    full-IDR video (self-tests 2026-12-15: ffmpeg all-IDR 1 fps
+    froze the player clock at 0, P-frame sparse played smooth),
+    and IDR decode bursts on the throttled Pi gate A/V sync."""
+    if not jpeg_bytes:
+        return None
+    tmp_path = None
+    try:
+        import subprocess
+        import tempfile
+        # File input (not pipe): image2pipe does not loop a
+        # piped still (yields exactly 1 frame); a real file loops.
+        fd, tmp_path = tempfile.mkstemp(suffix=".jpg")
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(jpeg_bytes)
+        proc = subprocess.run(
+            ["ffmpeg", "-v", "error", "-loop", "1", "-framerate",
+             str(fps), "-i", tmp_path, "-frames:v", str(count),
+             "-c:v", "libx264", "-preset", "veryfast", "-bf", "0",
+             "-pix_fmt", "yuv420p",
+             "-x264-params", "aud=1",
+             "-f", "h264", "pipe:1"],
+            input=jpeg_bytes, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, timeout=30)
+        aus = _split_aus(proc.stdout or b"")
+        log("card h264 segment: %d AUs from %d bytes"
+            % (len(aus), len(proc.stdout or b"")))
+        try:
+            os.unlink(tmp_path)
+        except Exception:
+            pass
+        if aus:
+            return aus
+        log("card h264 segment produced no AU (rc=%s, %d bytes)"
+            % (proc.returncode, len(proc.stdout or b"")))
+        return None
+    except Exception as exc:
+        log("card h264 segment encode failed:", exc)
+        try:
+            if tmp_path:
+                os.unlink(tmp_path)
+        except Exception:
+            pass
+        return None
+
+
+def to_audio_png():
+    """Audio-only: ONE continuous MPEG-TS stream (AAC + H.264
+    still card frames). mpv loadfiles live.ts once per session
+    and never reloads on track change — audio is a separate
+    channel that plays uninterrupted behind visual swaps (owner
+    requirement). The FIFO writer thread starts BEFORE this
+    (begin_rtsp_session) so mpv's read-open unblocks immediately."""
+    with MPV_TRANSITION_LOCK:
+        _mpv_cmd("set_property", "pause", False)
+        _mpv_cmd("set_property", "speed", 1)
+        _set_loop(True)
+        card_path = NOWPLAYING_PNG_PATH
+        try:
+            card_path = render_nowplaying_card() or NOWPLAYING_PNG_PATH
+        except Exception as exc:
+            log("nowplaying card render failed (static fallback):", exc)
+        _clear_audio_files()
+        # Live-edge playback: cache OFF + tiny probe. Leftover
+        # cache properties from link sessions persist on the one
+        # mpv (cache-secs=60 etc.); with them mpv buffered minutes
+        # of this FIFO before starting — card minutes late, audio
+        # stale from cache start (journal: '(Buffering) AV 00:00').
+        # cache-pause too: a link session leaves cache-pause=yes +
+        # cache-secs=3600000 on the long-lived mpv -> playback
+        # never starts on the FIFO (tracks=[] forever, black TV),
+        # while bare mpv CLI on the same pipe plays instantly.
+        _mpv_cmd("set_property", "cache", "no")
+        _mpv_cmd("set_property", "cache-pause", "no")
+        _mpv_cmd("set_property", "cache-pause-initial", "no")
+        _mpv_cmd("set_property", "cache-secs", "40")
+        _mpv_cmd("set_property", "demuxer-readahead-secs", "0")
+        # demuxer-max-bytes=0 MEANS ZERO on this mpv build: packet
+        # queues strangle -> instant EOF, tracks=[], black TV
+        # (self-test 2026-12-15: 0 dead, 16MiB plays instantly).
+        # 16MiB proven field values (audio start + continuity).
+        # Smaller caps (2MiB tried 2026-12-15) starved the mpv
+        # start gate: 1-2 min to first audio — reverted.
+        _mpv_cmd("set_property", "demuxer-max-bytes", "16777216")
+        _mpv_cmd("set_property", "demuxer-max-back-bytes", "16777216")
+        # MPEG-TS transport (the screen-cast path, field-proven
+        # instant start in mpv): tiny probe + lavf mpegts. The
+        # Matroska/V_MJPEG experiment never started reliably in
+        # mpv (6 self-tests: '(Buffering) AV 00:00:00', jump-to-5s,
+        # black TV) — abandoned 2026-12-15.
+        _mpv_cmd("set_property", "demuxer-lavf-o",
+                 "probesize=32768,analyzeduration=100000")
+        _mpv_cmd("set_property", "demuxer-lavf-format", "mpegts")
+        STATE.card_au = None
+        ok = mpv_loadfile(LIVE_TS_FIFO)
+        _stats_cmd(False)
+        STATE.screen = "audio"
+        log("mpv -> live.ts audio+card stream ok=%s" % ok)
+        # Encode the initial card AFTER loadfile: audio starts as
+        # soon as the writer drains the queued RTP frames; the
+        # card AU joins a few seconds later at its synthesized
+        # PTS (self-test: encode-first delayed start ~9 s).
+        try:
+            au = _card_h264_segment(_card_jpeg_bytes(card_path), 1, 8)
+        except Exception as exc:
+            au = None
+            log("initial card encode failed:", exc)
+        if au:
+            _queue_live("img", au, 0)
+
+
+def mpv_health_loop():
+    """WH021 T06: watch IPC health. Boot -> idle. Death -> the
+    castpanel-mpv systemd unit restarts the process -> re-apply idle
+    and end any session honestly (phone sees the RTSP conn close; it
+    never shows a fake LIVE against a dead player)."""
+    was_up = False
+    while True:
+        time.sleep(2)
+        up = _mpv_get("mpv-version") is not None
+        if up and not was_up:
+            pid = _mpv_get("pid")
+            STATE.mpv_up = True
+            if isinstance(pid, (int, float)):
+                STATE.mpv_pid = int(pid)
+            log("mpv IPC up (pid=%s)" % STATE.mpv_pid)
+            # The mpv unit's RuntimeDirectory owns /run/castpanel and
+            # exists by the time its IPC socket answers — (re)create
+            # FIFOs here so a receiver-first boot race cannot strand us.
+            ensure_runtime_dirs()
+            if STATE.screen == "boot":
+                to_idle("boot")
+            elif STATE.casting or STATE.link_active:
+                log("mpv restarted mid-session; ending session honestly")
+                end_cast_session("mpv crash restart")
+            else:
+                to_idle("mpv crash restart")
+        elif not up and was_up:
+            STATE.mpv_up = False
+            log("mpv IPC down (process died; castpanel-mpv unit restarts it)")
+        was_up = up
+
+
+def _link_time_pos():
+    v = _mpv_get("time-pos")
+    return float(v) if isinstance(v, (int, float)) else None
+
+
+# WH024 watch mode (VOD/YouTube): mpv-native sliding-window cache +
+# ABR-lite. The Pi never downloads the whole file and never spawns a
+# second player: one mpv, cache props per load, phone re-picks the
+# rung. Knobs live in settings.json (watchCacheSecs, watchInitialWait,
+# watchRebufferWait, watchMaxBytesMiB, abrEnabled) with safe defaults.
+WATCH_RUNGS = ["480p", "720p", "1080p"]
+WATCH_RUNG_BPS = {"480p": 1200000, "720p": 3000000, "1080p": 6000000}
+
+
+def _watch_knob(name, default):
+    try:
+        return STATE.settings.get(name, default)
+    except Exception:
+        return default
+
+
+def _watch_notice(text):
+    try:
+        _mpv_cmd("script-message-to", "castpanel-stats", "watch-notice", text)
+    except Exception:
+        pass
+
+
+def _watch_lua_end():
+    try:
+        _mpv_cmd("script-message-to", "castpanel-stats", "watch-end")
+    except Exception:
+        pass
+
+
+def _watch_throttled_value():
+    """Parsed `vcgencmd get_throttled` (0 == clean PSU). None = unknown."""
+    now = time.time()
+    if STATE.watch_throttled_at and now - STATE.watch_throttled_at < 10:
+        return STATE.watch_throttled
+    val = None
+    try:
+        out = subprocess.run(["vcgencmd", "get_throttled"],
+                             capture_output=True, text=True,
+                             timeout=5).stdout
+        val = int(out.split("=", 1)[1].strip(), 16)
+    except Exception:
+        val = None
+    STATE.watch_throttled = val
+    STATE.watch_throttled_at = now
+    return val
+
+
+def _watch_request_reresolve(rung, reason, position):
+    """Ask the phone to re-pick `rung` and restart THIS mpv at `position`
+    (WH024 resume). The reload is a rung switch, never a cold start:
+    Lua gets watch-begin 0 (no full-screen bar) + a corner notice."""
+    old = STATE.watch_rung or rung
+    STATE.watch_last_switch = time.time()
+    STATE.watch_rung = rung
+    if reason == "expiry":
+        txt = "Resuming\u2026"
+    elif reason == "throttle":
+        txt = "%s (Pi power cap)" % rung
+    else:
+        txt = "%s \u2192 %s" % (old, rung)
+    try:
+        _mpv_cmd("script-message-to", "castpanel-stats", "watch-begin", "0")
+    except Exception:
+        pass
+    _watch_notice(txt)
+    log("watch ABR: %s -> %s at %.1fs (%s)" % (reason, rung, position, txt))
+    sender = STATE.ws_sender
+    if sender is not None:
+        try:
+            sender({"type": "watch.reresolve", "rung": rung,
+                    "reason": reason,
+                    "position": round(float(position or 0), 2)})
+        except Exception:
+            pass
+
+
+def start_link_player(url, audio_url, title, vcodec="", skip_segments=None,
+                      rung="", bitrate_bps=0, start_pos=0.0, reresolve=False):
+    """Lane AF-2 via the ONE mpv (WH021): per-file hwdec/cache, loadfile
+    replace, ack `playing` only after a real time-pos (WH015 section 3
+    honesty). Returns (ok, err)."""
+    segs = []
+    for item in list(skip_segments or [])[:64]:
+        try:
+            s, e = float(item[0]), float(item[1])
+        except Exception:
+            continue
+        if 0 <= s < e:
+            segs.append((s, e))
+    segs.sort()
+    # Zero-copy v4l2m2m on vo=gpu is the realtime 1080p path on this Pi
+    # (field matrix 2026-12-15: gpu+copy 0.40x, gpu+nocopy 1.000x) —
+    # overrides the -copy spelling in PLAN 8.4 (WH021 Task 5.5).
+    h264 = (vcodec or "").lower() in ("h264", "avc")
+    with CAST_LOCK:
+        STATE.session_gen += 1
+        gen = STATE.session_gen
+        STATE.link_skip = segs
+        # WH024 watch state for this load (resume/climb bookkeeping).
+        STATE.watch_rung = rung if rung in WATCH_RUNGS else ""
+        STATE.watch_target_bps = (int(bitrate_bps or 0)
+                                  or WATCH_RUNG_BPS.get(STATE.watch_rung,
+                                                        3000000))
+        STATE.watch_position = float(start_pos or 0)
+        STATE.watch_started = False
+        if not reresolve:
+            STATE.watch_climbed_1080 = False
+            STATE.watch_reresolve_attempts = 0
+        STATE.watch_last_switch = time.time()
+        STATE.link_duration = 0.0
+        # copy path: nocopy HW-overlay scanout is black on this Pi (owner-confirmed 2026-12-15)
+        _mpv_cmd("set_property", "hwdec", "v4l2m2m-copy" if h264 else "no")
+        _mpv_cmd("set_property", "pause", False)  # WH024: cache-pause-initial governs the first hold
+        _mpv_cmd("set_property", "speed", 1)
+        _set_loop(False)
+        # WH021 Task 5.1: real demuxer cache pulled ahead of playback
+        # (target 10-30 s buffered before first frame under load);
+        # first-frame latency is logged for that measurement.
+        # No loadfile options dict (mpv 0.40 rejects it over IPC —
+        # see mpv_loadfile); set the same props before loading and
+        # audio-add the separate track after.
+        # WH024 watch mode: ONE mpv-native sliding window (no manual
+        # prebuffer, no full download). Cache is RAM-bounded (the Pi
+        # has ~320 MiB available: 150 MiB cap default, knob
+        # watchMaxBytesMiB); cache-pause-initial holds the FIRST load
+        # until watchInitialWait seconds are buffered (Lua gradient
+        # bar), steady state resumes at watchRebufferWait (10 s
+        # cushion). Mirror lanes reset every one of these props.
+        _watch_secs = int(_watch_knob("watchCacheSecs", 60))
+        _watch_mib = int(_watch_knob("watchMaxBytesMiB", 150))
+        _mpv_cmd("set_property", "cache", "yes")
+        _mpv_cmd("set_property", "cache-secs", str(_watch_secs))
+        _mpv_cmd("set_property", "demuxer-max-bytes", "%dMiB" % _watch_mib)
+        _mpv_cmd("set_property", "demuxer-max-back-bytes", "32MiB")
+        _mpv_cmd("set_property", "demuxer-readahead-secs", str(_watch_secs))
+        _mpv_cmd("set_property", "cache-on-disk", "no")
+        _mpv_cmd("set_property", "cache-pause", "yes")
+        _mpv_cmd("set_property", "cache-pause-initial",
+                 "no" if reresolve else "yes")
+        _mpv_cmd("set_property", "cache-pause-wait",
+                 str(int(_watch_knob("watchRebufferWait", 10)) if reresolve
+                     else int(_watch_knob("watchInitialWait", 30))))
+        t0 = time.monotonic()
+        _clear_audio_files()
+        _mpv_cmd("set_property", "demuxer-lavf-format", "")
+        ok_link = mpv_loadfile(url)
+        # NOTE: separate audio is audio-added only AFTER time-pos
+        # proves the demuxer is up (immediate audio-add fails with
+        # "error running command" while opening, field 2026-12-15).
+        STATE.screen = "link"
+        try:
+            _mpv_cmd("script-message-to", "castpanel-stats", "watch-begin",
+                     "0" if reresolve else "1")
+        except Exception:
+            pass
+    # WH024 watch mode: mpv's native cache IS the sliding window now.
+    # cache-pause-initial (first load only) holds playback until
+    # watchInitialWait seconds are buffered \u2014 the Lua overlay draws the
+    # ONE full-screen gradient bar for exactly this hold; steady-state
+    # stalls only get the corner spinner (cache-pause-wait cushion).
+    # No manual prebuffer poll, no OSD text. The ack below still waits
+    # for REAL playback (paused-for-cache released), WH015 SS3 honesty;
+    # a resume load deliberately breaks out after 8 s so playback
+    # resumes onto the spinner instead of a frozen phone UI. The
+    # resume seek fires as soon as the demuxer reports a position
+    # (seeking while buffering is legal in mpv).
+    buf_deadline = t0 + (25 if reresolve else 75)
+    seek_done = start_pos <= 5
+    buffer_released = False
+    while time.monotonic() < buf_deadline:
+        if STATE.session_gen != gen:
+            return False, "link_unplayable"
+        pos = _link_time_pos()
+        if pos is not None and not seek_done:
+            _mpv_cmd("seek", start_pos, "absolute")
+            seek_done = True
+            log("link resume seek -> %.1fs" % start_pos)
+        if pos is not None and _mpv_get("paused-for-cache") is False:
+            buffer_released = True
+            break
+        if reresolve and pos is not None and time.monotonic() - t0 > 8:
+            break  # resume accepted onto the spinner; watcher confirms
+        time.sleep(0.25)
+    log("link buffer wait done pos=%s ahead=%ss released=%s after %.1fs"
+        % (_link_time_pos(), _mpv_get("demuxer-cache-duration"),
+           buffer_released, time.monotonic() - t0))
+    deadline = max(t0 + 20, time.monotonic() + 20)
+    loaded = False
+    audio_added = not audio_url
+    audio_tries = 0
+    while time.monotonic() < deadline:
+        if STATE.session_gen != gen:
+            return False, "link_unplayable"  # superseded/stopped mid-load
+        if (_link_time_pos() is not None
+                and (buffer_released or reresolve
+                     or _mpv_get("paused-for-cache") is False)):
+            loaded = True
+            if audio_added:
+                break
+            audio_tries += 1
+            r = mpv_ipc(MPV_IPC_PATH, ["audio-add", audio_url, "select"], reply=True)
+            ok_a = False
+            if r:
+                for _line in r.splitlines():
+                    try:
+                        _o = json.loads(_line)
+                    except Exception:
+                        continue
+                    if _o.get("error") == "success":
+                        ok_a = True
+            if ok_a:
+                audio_added = True
+                log("link separate audio attached (try %d)" % audio_tries)
+                break
+            if audio_tries >= 4:
+                log("link separate audio-add failed after %d tries (video continues muted)"
+                    % audio_tries)
+                break
+            time.sleep(0.75)
+            continue
+        time.sleep(0.25)
+    with CAST_LOCK:
+        if STATE.session_gen != gen:
+            return False, "link_unplayable"
+        if loaded and _link_time_pos() is not None:
+            STATE.link_active = True
+            STATE.link_title = title or url
+            STATE.watch_started = True
+            log("link playing after %.1fs: %s"
+                % (time.monotonic() - t0, STATE.link_title))
+            threading.Thread(target=_link_watcher, args=(gen,),
+                             daemon=True, name="link-watch").start()
+            return True, ""
+        STATE.link_skip = []
+        to_idle("link load failed")
+        log("link load failed (no time-pos in 20s): %s" % url)
+        return False, "link_unplayable"
+
+
+def _link_watcher(gen):
+    """WH024 watch monitor: SponsorBlock seeks, position saving, dead-
+    stream resume (EOF before the natural end -> phone re-resolves at
+    the saved position), and ABR-lite (1 s metrics, one-rung steps,
+    60 s switch budget; climbs need >=45 s ahead for >=15 s, fetch
+    >=1.5x the next rung, ~0 decoder drops and a clean PSU)."""
+    def _idle_exit(pos, dur):
+        with CAST_LOCK:
+            if STATE.session_gen == gen and STATE.link_active:
+                STATE.link_active = False
+                STATE.link_skip = []
+                title = STATE.link_title
+                STATE.link_title = ""
+                STATE.watch_started = False
+                to_idle("link EOF")
+                log("link ended naturally: %s" % title)
+                sender = STATE.ws_sender
+                if sender is not None:
+                    try:
+                        sender({"type": "session.state", "state": "idle",
+                                "position": round(float(pos or 0), 2),
+                                "duration": round(float(dur or 0), 2)})
+                    except Exception:
+                        pass
+
+    abr_on = bool(_watch_knob("abrEnabled", True))
+    m_pos = None
+    m_ahead = None
+    m_drops = None
+    m_t = 0.0
+    ahead_good = 0
+    rebuf_good = 0
+    death_at = 0.0
+    fill_bps = None  # last measured fill rate (network capability)
+    seen_pos = False  # file-gone death only once playback was seen
+    while STATE.session_gen == gen and STATE.link_active:
+        pos = _link_time_pos()
+        dur = _mpv_get("duration")
+        if dur:
+            try:
+                STATE.link_duration = float(dur)
+            except Exception:
+                pass
+        if pos is not None:
+            STATE.watch_position = float(pos)
+            seen_pos = True
+        # Death = explicit EOF flag, or the file vanished entirely
+        # (hard demux failure e.g. expired URL: mpv unloads the file
+        # and eof-reached becomes unavailable -- NOT a natural end.
+        # Found by the WH024 S2 expiry soak: watcher spun forever.)
+        file_gone = (pos is None and STATE.watch_started and seen_pos
+                     and _mpv_get("core-idle") is True)
+        if _mpv_get("eof-reached") is True or file_gone:
+            eff_pos = float(pos) if pos is not None else float(
+                STATE.watch_position or 0)
+            reached_end = (STATE.link_duration > 0
+                           and eff_pos >= STATE.link_duration - 8)
+            if (STATE.watch_started and not reached_end
+                    and STATE.watch_reresolve_attempts < 3):
+                # Stream died mid-play (expired googlevideo URL etc.):
+                # ask the phone for a fresh URL at the saved position.
+                # Stay in the loop until it answers (its load bumps
+                # session_gen, which exits us) or attempts run out.
+                if time.time() - death_at >= 20:
+                    death_at = time.time()
+                    STATE.watch_reresolve_attempts += 1
+                    log("link stream died at %.1fs (attempt %d) -> reresolve"
+                        % (eff_pos, STATE.watch_reresolve_attempts))
+                    _watch_request_reresolve(
+                        STATE.watch_rung or "720p", "expiry", eff_pos)
+                time.sleep(0.5)
+                continue
+            _idle_exit(pos, STATE.link_duration)
+            return
+        # SponsorBlock (unchanged field behaviour).
+        segs = STATE.link_skip
+        if segs and pos is not None:
+            for s, e in segs:
+                if s <= pos < e - 0.25:
+                    log("link skip segment %.1f-%.1f at %.1f" % (s, e, pos))
+                    _mpv_cmd("seek", e, "absolute")
+                    break
+        # First real playback of this load: steady-state cushion now
+        # (cache-pause-wait drops from the initial hold to 10 s).
+        if not STATE.watch_started and pos is not None:
+            if _mpv_get("paused-for-cache") is False:
+                STATE.watch_started = True
+                _mpv_cmd("set_property", "cache-pause-wait",
+                         str(int(_watch_knob("watchRebufferWait", 10))))
+                log("link playback started (rebuffer cushion armed)")
+        # ABR-lite metrics, 1 s cadence. Soft picture > freeze: steps
+        # trade height for continuity, never frame-drops (WH021).
+        now = time.time()
+        if abr_on and STATE.watch_started and now - m_t >= 1.0 \
+                and STATE.watch_rung in WATCH_RUNGS:
+            dt = now - m_t if m_t else 0.0
+            m_t = now
+            ahead = _mpv_get("demuxer-cache-duration")
+            ahead_f = float(ahead) if isinstance(ahead, (int, float)) else None
+            # Decode health only: frame-drop-count (vo presentation
+            # drops) runs ~4/s at 480p on this throttled PSU with ZERO
+            # decoder drops (WH024 S4 soak) and would block every
+            # climb; PSU state is gated separately via the thr check.
+            drops = _mpv_get("decoder-frame-drop-count")
+            if not isinstance(drops, (int, float)):
+                drops = None
+            drop_rate = None
+            if drops is not None and m_drops is not None and dt > 0:
+                drop_rate = max(0.0, (float(drops) - m_drops) / dt)
+            fetch_bps = None
+            if (m_pos is not None and m_ahead is not None
+                    and ahead_f is not None and pos is not None and dt > 0
+                    and STATE.watch_target_bps > 0):
+                fetched_sec = (float(pos) - m_pos) + (ahead_f - m_ahead)
+                if fetched_sec >= 0:
+                    fetch_bps = fetched_sec * STATE.watch_target_bps / dt
+                    # Steady state fetches at exactly the stream bitrate;
+                    # only while the window is FILLING does fetch_bps
+                    # measure network capability. Remember the BEST
+                    # fill rate as the climb yardstick (S4 proof: a
+                    # steady-state-only gate can never pass, and a
+                    # late jitter sample must not poison the fill).
+                    if ahead_f > m_ahead + 0.2 and (
+                            fill_bps is None or fetch_bps > fill_bps):
+                        fill_bps = fetch_bps
+            m_pos = float(pos) if pos is not None else m_pos
+            m_ahead = ahead_f if ahead_f is not None else m_ahead
+            m_drops = drops
+            if dt > 0:
+                rung = STATE.watch_rung
+                ridx = WATCH_RUNGS.index(rung)
+                switch_ok = (now - STATE.watch_last_switch) >= 60
+                rebuf_good = (rebuf_good + 1
+                              if _mpv_get("paused-for-cache") is True else 0)
+                thr = _watch_throttled_value()
+                if switch_ok and ridx > 0 and (rebuf_good >= 2 or (
+                        drop_rate is not None and drop_rate > 2.0)):
+                    _watch_request_reresolve(
+                        WATCH_RUNGS[ridx - 1], "stepdown",
+                        float(pos or STATE.watch_position or 0))
+                    rebuf_good = 0
+                    ahead_good = 0
+                elif switch_ok and ridx > 0 and thr not in (0, None):
+                    _watch_request_reresolve(
+                        WATCH_RUNGS[ridx - 1], "throttle",
+                        float(pos or STATE.watch_position or 0))
+                    ahead_good = 0
+                nxt_bps = WATCH_RUNG_BPS[WATCH_RUNGS[min(ridx + 1, 2)]]
+                clean = (ahead_f is not None and ahead_f >= 45
+                         and (drop_rate is None or drop_rate < 0.5)
+                         and thr == 0
+                         and (fill_bps is None
+                              or fill_bps >= 1.5 * nxt_bps))
+                ahead_good = ahead_good + 1 if clean else 0
+                if ahead_good >= 15 and switch_ok and ridx < 2:
+                    nxt = WATCH_RUNGS[ridx + 1]
+                    if nxt != "1080p" or not STATE.watch_climbed_1080:
+                        if nxt == "1080p":
+                            STATE.watch_climbed_1080 = True
+                        _watch_request_reresolve(
+                            nxt, "climb",
+                            float(pos or STATE.watch_position or 0))
+                        ahead_good = 0
+        time.sleep(0.5)
+
+
+def stop_link_player():
+    """Stop AF-2 in the SAME mpv -> idle. Caller must NOT hold
+    CAST_LOCK (non-reentrant); end_cast_session inlines this."""
+    with CAST_LOCK:
+        STATE.session_gen += 1
+        STATE.link_active = False
+        STATE.link_skip = []
+        STATE.link_title = ""
+        STATE.watch_started = False
+        STATE.watch_position = 0.0
+        to_idle("link stop")
+
+
+def on_paired_change():
+    """Pairing state changed: refresh the OSD text only (WH021) — the
+    idle image is never reloaded for a text change."""
+    if STATE is None:
+        return
+    show_pairing_text()
+
+
+# ---------------------------------------------------------------- mDNS
+
+def encode_name(name):
+    out = b""
+    for label in name.rstrip(".").split("."):
+        raw = label.encode("utf-8")
+        out += bytes([len(raw)]) + raw
+    return out + b"\x00"
+
+
+def _iface_ipv4(name):
+    try:
+        import fcntl
+        packed = struct.pack("256s", name.encode()[:15])
+        out = fcntl.ioctl(socket.socket(socket.AF_INET, socket.SOCK_DGRAM).fileno(),
+                          0x8915, packed)  # SIOCGIFADDR
+        return socket.inet_ntoa(out[20:24])
+    except OSError:
+        return None
+
+
+def primary_ip():
+    # Prefer wlan0 when present: this Pi's eth0 lost L2 (cable/switch) while
+    # its wlan0 stays routable from the phone subnet (field finding,
+    # 2026-12-14). Phones reach the wlan address routed; on a healthy
+    # wired setup wlan0 usually has no address and eth0 wins by fallthrough.
+    wlan = _iface_ipv4("wlan0")
+    if wlan and not wlan.startswith("127."):
+        return wlan
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.connect(("192.0.2.1", 9))  # TEST-NET, never actually sends
+        return sock.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
+    finally:
+        sock.close()
+
+
+class MdnsResponder(threading.Thread):
+    def __init__(self, state: ReceiverState):
+        super().__init__(daemon=True, name="mdns")
+        self.state = state
+        hostname = socket.gethostname()
+        self.host_name = "%s.local" % hostname
+        self.instance = "%s.%s" % (state.name, SERVICE_TYPE)
+        self.ip = primary_ip()
+        # Google Cast discovery (_googlecast._tcp.local): makes the Pi
+        # APPEAR in Cast sender device lists (YouTube / Chrome). Discovery
+        # only — official senders then require Google deviceauth (a device
+        # certificate signed by Google's CA; Chromium cast_auth_util
+        # VerifyCredentials) and drop non-certified receivers, so a tap in
+        # the YouTube/ReVanced app still cannot connect. We never fake or
+        # use Google certificates; the working YouTube path stays AF-2.
+        self.gcast_service = "_googlecast._tcp.local"
+        safe = "".join(c if c.isalnum() or c in "-_" else "-"
+                       for c in state.name).strip("-") or "CastPanel"
+        self.gcast_instance = "%s.%s" % (safe, self.gcast_service)
+        seed = socket.gethostname()
+        try:
+            with open("/etc/machine-id") as fh:
+                seed += fh.read().strip()
+        except OSError:
+            pass
+        self.gcast_id = hashlib.md5(seed.encode()).hexdigest()
+        self._seen5353 = {}  # ip -> last time a :5353 querier (Cast SDK) asked
+
+    def build_response(self, wanted, records=None):
+        """wanted: set of qtypes to include (255 = all)."""
+        order = [12, 33, 16, 1]
+        types = order if 255 in wanted else [t for t in order if t in wanted]
+        if not types:
+            return None
+        recs = records if records is not None else self._full_records()
+        answers = [recs[t] for t in types]
+        header = struct.pack(">HHHHHH", 0, 0x8400, 0, len(answers), 0, 0)
+        return header + b"".join(answers)
+
+    def _full_records(self):
+        ttl = 120
+        instance_b = encode_name(self.instance)
+        service_b = encode_name(SERVICE_TYPE)
+        host_b = encode_name(self.host_name)
+
+        def rr(name_b, rtype, rdata, flush=False):
+            # DNS RR wire format: NAME, TYPE, CLASS (1 = IN; top bit is the
+            # mDNS cache-flush flag), TTL, RDLENGTH, RDATA.
+            klass = 1 | (0x8000 if flush else 0)
+            return (name_b + struct.pack(">HHI", rtype, klass, ttl)
+                    + struct.pack(">H", len(rdata)) + rdata)
+
+        ptr_rdata = instance_b
+        srv_rdata = struct.pack(">HHH", 0, 0, self.state.port) + host_b
+        txt_rdata = b"".join(bytes([len(s)]) + s for s in
+                             [b"v=1", ("name=" + self.state.name).encode("utf-8"), b"path=/control"])
+        a_rdata = socket.inet_aton(self.ip)
+        return {
+            12: rr(service_b, 12, ptr_rdata),
+            33: rr(instance_b, 33, srv_rdata, flush=True),
+            16: rr(instance_b, 16, txt_rdata, flush=True),
+            1: rr(host_b, 1, a_rdata, flush=True),
+        }
+
+    @staticmethod
+    def _make_rr(name_b, rtype, rdata, flush=False, ttl=120):
+        klass = 1 | (0x8000 if flush else 0)
+        return (name_b + struct.pack(">HHI", rtype, klass, ttl)
+                + struct.pack(">H", len(rdata)) + rdata)
+
+    def _googlecast_records(self):
+        # Chromium openscreen doc: PTR _googlecast._tcp.local -> instance,
+        # SRV port 8009, TXT id/ve/ca/fn/st/md, A host (mDNS TTLs <= 120).
+        instance_b = encode_name(self.gcast_instance)
+        service_b = encode_name(self.gcast_service)
+        host_b = encode_name(self.host_name)
+        txt_strings = [
+            ("id=" + self.gcast_id).encode(),
+            b"ve=02",
+            b"ca=5",
+            ("fn=" + self.state.name).encode("utf-8"),
+            b"st=0",
+            b"md=Chromecast",
+        ]
+        txt_rdata = b"".join(bytes([len(s)]) + s for s in txt_strings)
+        srv_rdata = struct.pack(">HHH", 0, 0, 8009) + host_b
+        return {
+            12: self._make_rr(service_b, 12, instance_b),
+            33: self._make_rr(instance_b, 33, srv_rdata, flush=True),
+            16: self._make_rr(instance_b, 16, txt_rdata, flush=True),
+            1: self._make_rr(host_b, 1, socket.inet_aton(self.ip), flush=True),
+        }
+
+    def announce(self, sock):
+        packets = [self.build_response({255}),
+                   self.build_response({255}, self._googlecast_records())]
+        for packet in packets:
+            if packet:
+                for _ in range(3):
+                    try:
+                        sock.sendto(packet, (MDNS_GROUP, MDNS_PORT))
+                    except OSError as exc:
+                        log("mDNS announce failed:", exc)
+                    time.sleep(0.25)
+
+    def run(self):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind(("", MDNS_PORT))
+        except OSError as exc:
+            log("mDNS bind failed (continuing without discovery):", exc)
+            return
+        mreq = socket.inet_aton(MDNS_GROUP) + struct.pack("=I", socket.INADDR_ANY)
+        try:
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+        except OSError as exc:
+            log("mDNS join multicast failed:", exc)
+        log("mDNS responder up: %s at %s:%d (ip %s); googlecast %s" % (self.instance, self.host_name, self.state.port, self.ip, self.gcast_instance))
+        self.announce(sock)
+        wanted_names = {SERVICE_TYPE, self.instance, self.host_name,
+                        self.gcast_service, self.gcast_instance}
+        sock.settimeout(5.0)
+        while True:
+            try:
+                data, addr = sock.recvfrom(65536)
+            except socket.timeout:
+                # Receiver now starts before network-online (fast boot):
+                # refresh the advertised IP when the network arrives.
+                fresh_ip = primary_ip()
+                if fresh_ip != self.ip and not fresh_ip.startswith("127."):
+                    log("mDNS ip %s -> %s (network came up)" % (self.ip, fresh_ip))
+                    self.ip = fresh_ip
+                    self.announce(sock)
+                # Routed setups (phone on a different subnet than the Pi's
+                # NICs) never hear multicast: also unicast-announce to any
+                # configured phone IPs so NSD discovery still finds us.
+                # Include the googlecast packet + IPs of :5353 queriers we
+                # have already answered (Cast SDK senders bind 5353; APs
+                # drop wired->wireless multicast, unicast crosses fine).
+                now = time.time()
+                self._seen5353 = {ip: t for ip, t in self._seen5353.items()
+                                  if now - t < 600}
+                targets = list(self.state.announce_unicast_to) + list(self._seen5353)
+                if targets:
+                    for packet in (self.build_response({255}),
+                                   self.build_response({255}, self._googlecast_records())):
+                        if not packet:
+                            continue
+                        for ip in targets:
+                            try:
+                                sock.sendto(packet, (ip, MDNS_PORT))
+                            except OSError:
+                                pass
+                continue
+            except OSError:
+                continue
+            try:
+                response = self._handle_query(data, wanted_names)
+            except Exception as exc:  # never let a bad packet kill discovery
+                log("mDNS query parse error:", exc)
+                continue
+            if response:
+                log("mDNS answer ->", addr)
+                if addr[1] == MDNS_PORT:
+                    self._seen5353[addr[0]] = time.time()
+                dest = addr if addr[1] != MDNS_PORT else (MDNS_GROUP, MDNS_PORT)
+                try:
+                    sock.sendto(response, dest)
+                    if dest[0] == MDNS_GROUP:
+                        # Also unicast a copy: home APs commonly drop
+                        # wired->wireless multicast, so a multicast-only
+                        # answer never reaches WiFi senders (field finding:
+                        # Pi answered Cast queries, YouTube never listed it).
+                        sock.sendto(response, addr)
+                except OSError:
+                    pass
+
+    def _handle_query(self, data, wanted_names):
+        if len(data) < 12:
+            return None
+        _qid, _flags, qdcount, _an, _ns, _ar = struct.unpack(">HHHHHH", data[:12])
+        offset = 12
+        answers = []
+        custom = None
+        gcast = None
+        for _ in range(qdcount):
+            labels = []
+            while offset < len(data):
+                length = data[offset]
+                offset += 1
+                if length == 0:
+                    break
+                if length & 0xC0:
+                    offset += 1  # compression pointer ends the name here
+                    break
+                labels.append(data[offset:offset + length].decode("utf-8", "replace"))
+                offset += length
+            if offset + 4 > len(data):
+                return None
+            qtype, _qclass = struct.unpack(">HH", data[offset:offset + 4])
+            offset += 4
+            qname = ".".join(labels)
+            if qname in (self.gcast_service, self.gcast_instance):
+                if gcast is None:
+                    gcast = self._googlecast_records()
+                recs = gcast
+            elif qname in wanted_names:
+                if custom is None:
+                    custom = self._full_records()
+                recs = custom
+            else:
+                continue
+            if qtype == 255:
+                answers.extend(recs.values())
+            elif qtype in recs:
+                answers.append(recs[qtype])
+        if not answers:
+            return None
+        header = struct.pack(">HHHHHH", 0, 0x8400, 0, len(answers), 0, 0)
+        return header + b"".join(answers)
+
+
+# ---------------------------------------------------------------- Lane B audio (RTSP/RTP -> mpv)
+
+AAC_SF_INDEX = {96000: 0, 88200: 1, 64000: 2, 48000: 3, 44100: 4, 32000: 5,
+                24000: 6, 22050: 7, 16000: 8, 12000: 9, 11025: 10, 8000: 11}
+
+
+def _adts_header(frame_len, sf_index=3):
+    flen = 7 + frame_len
+    profile, channels = 1, 2  # AAC-LC, stereo (sf_index from session rate)
+    # channel_configuration is split across byte2 bit0 (MSB), byte3 bit7
+    # (MID) and byte3 bit6 (LSB). Omitting the MID bit made stereo(2)
+    # encode as config 0 (PCE) -> ffmpeg "0 channels" -> mpv never
+    # demuxes (WH016 A2 root cause, proven vs ffmpeg-generated ADTS).
+    return bytes([
+        0xFF, 0xF1,
+        ((profile & 3) << 6) | ((sf_index & 15) << 2) | ((channels >> 2) & 1),
+        (((channels >> 1) & 1) << 7) | ((channels & 1) << 6) | ((flen >> 11) & 3),
+        (flen >> 3) & 0xFF,
+        ((flen & 7) << 5) | 0x1F,
+        0xFC,
+    ])
+
+
+# ---------------------------------------------------------------- WH021 live TS muxer + FIFO writers
+
+def _mux_crc32(data):
+    """MPEG CRC-32 (poly 0x04C11DB7, init 0xFFFFFFFF) for PAT/PMT."""
+    crc = 0xFFFFFFFF
+    for b in data:
+        crc ^= b << 24
+        for _ in range(8):
+            if crc & 0x80000000:
+                crc = ((crc << 1) ^ 0x04C11DB7) & 0xFFFFFFFF
+            else:
+                crc = (crc << 1) & 0xFFFFFFFF
+    return crc
+
+
+def _mux_pts_bytes(prefix, v):
+    v &= (1 << 33) - 1
+    return bytes([
+        (prefix << 4) | (((v >> 30) & 7) << 1) | 1,
+        (v >> 22) & 0xFF,
+        (((v >> 15) & 0x7F) << 1) | 1,
+        (v >> 7) & 0xFF,
+        ((v & 0x7F) << 1) | 1,
+    ])
+
+
+def _mux_pcr_bytes(pcr90):
+    base = pcr90 & ((1 << 33) - 1)
+    return bytes([
+        (base >> 25) & 0xFF,
+        (base >> 17) & 0xFF,
+        (base >> 9) & 0xFF,
+        (base >> 1) & 0xFF,
+        ((base & 1) << 7) | 0x7E,  # reserved 011111 + ext bit9=0
+        0,                          # ext low 8 bits
+    ])
+
+
+class TsMuxer:
+    """PAT/PMT/PES MPEG-TS from depacketized AUs (WH021 / PLAN 8.3).
+
+    Video: Annex-B AU bytes, RTP ts at 90 kHz. Audio: ADTS-framed AAC,
+    RTP ts at the session sample rate. Both tracks share the phone's
+    common capture clock (WH021 elapsedRealtime epoch), so absolute
+    90 kHz values are comparable across tracks; a global base (the
+    first-seen track's start) maps them to a small starting PTS.
+    If audio leads video by >200 ms at video start, leading audio
+    frames are trimmed — video is never slowed to chase audio
+    (PLAN 6.2.14). PCR rides the video PID every <=100 ms; PAT/PMT
+    repeat every 40 ms. DTS == PTS (Baseline, no B-frames).
+    """
+
+    PID_PAT, PID_PMT, PID_VIDEO, PID_AUDIO = 0x0000, 0x0100, 0x0101, 0x0102
+    START_PTS90 = 90000
+    LEAD_TRIM_90K = 18000  # 200 ms
+
+    def __init__(self, has_audio, sample_rate=48000):
+        self.has_audio = has_audio
+        self.sample_rate = sample_rate or 48000
+        self.cc = {self.PID_PAT: 0, self.PID_PMT: 0,
+                   self.PID_VIDEO: 0, self.PID_AUDIO: 0}
+        self.last_psi = 0.0
+        self.last_pcr = 0.0
+        self.global_base = None   # absolute 90k ticks of first-seen start
+        self.v_prev_raw = None
+        self.v_unwrapped = 0
+        self.v_shift = 0
+        self.v_started = False
+        self.v_start_pts = None   # output PTS90 of the first video AU
+        self.a_prev_raw = None
+        self.a_unwrapped = 0
+        self.a_shift = 0
+        self.a_started = False
+        self.a_delay90 = 0  # audio PTS delay vs video (90k ticks); set by writer
+
+    # --- timestamp normalization (32-bit RTP unwrap -> common 90k) ---
+    # Each track unwraps by delta from its raw 32-bit start. The two raw
+    # epochs only coincide until one clock wraps (video 90k wraps at
+    # ~13.3 h uptime, audio 48k at ~24.8 h), so they cannot be compared
+    # absolutely. Instead the SECOND track to start aligns its timeline
+    # to the first track's current position (both first frames are
+    # ~now): start skew between tracks is preserved, wrap offsets are
+    # absorbed into the per-track shift computed once at first frame.
+    def _audio_abs90(self):
+        return self.a_unwrapped * 90000 // self.sample_rate + self.a_shift
+
+    def _video_pts90(self, rtp_ts):
+        if self.v_prev_raw is None:
+            self.v_prev_raw = rtp_ts
+            self.v_unwrapped = rtp_ts
+            if self.a_started:
+                self.v_shift = self._audio_abs90() - self.v_unwrapped
+            self.v_started = True
+        else:
+            delta = (rtp_ts - self.v_prev_raw) & 0xFFFFFFFF
+            if delta >= 0x80000000:
+                delta -= 0x100000000
+            self.v_prev_raw = rtp_ts
+            self.v_unwrapped += delta
+        abs90 = self.v_unwrapped + self.v_shift
+        if self.global_base is None:
+            self.global_base = abs90
+        pts = self.START_PTS90 + (abs90 - self.global_base)
+        if self.v_start_pts is None:
+            self.v_start_pts = pts
+        return pts
+
+    def _audio_pts90(self, rtp_ts):
+        if self.a_prev_raw is None:
+            self.a_prev_raw = rtp_ts
+            self.a_unwrapped = rtp_ts
+            if self.v_started:
+                self.a_shift = ((self.v_unwrapped + self.v_shift)
+                                - self.a_unwrapped * 90000 // self.sample_rate)
+            self.a_started = True
+        else:
+            delta = (rtp_ts - self.a_prev_raw) & 0xFFFFFFFF
+            if delta >= 0x80000000:
+                delta -= 0x100000000
+            self.a_prev_raw = rtp_ts
+            self.a_unwrapped += delta
+        abs90 = self._audio_abs90()
+        if self.global_base is None:
+            self.global_base = abs90
+        return self.START_PTS90 + (abs90 - self.global_base) + self.a_delay90
+
+    # --- PSI ------------------------------------------------------------
+    def _pat(self):
+        section = bytes([0x00, 0xB0, 0x0D, 0x00, 0x01, 0xC1, 0x00, 0x00,
+                         0x00, 0x01, 0xE1, 0x00])
+        return b"\x00" + section + struct.pack(">I", _mux_crc32(section))
+
+    def _pmt(self):
+        streams = bytes([0x1B, 0xE1, 0x01, 0xF0, 0x00])  # H.264 video
+        if self.has_audio:
+            streams += bytes([0x0F, 0xE1, 0x02, 0xF0, 0x00])  # AAC ADTS
+        section = bytes([0x02, 0xB0, 0x09 + len(streams) + 4, 0x00, 0x01,
+                         0xC1, 0x00, 0x00, 0xE1, 0x01, 0xF0, 0x00]) + streams
+        return b"\x00" + section + struct.pack(">I", _mux_crc32(section))
+
+    def _psi(self):
+        return (self._emit(self.PID_PAT, self._pat(), True) +
+                self._emit(self.PID_PMT, self._pmt(), True))
+
+    # --- PES + TS packetization -----------------------------------------
+    def _pes(self, stream_id, payload, pts90, with_dts):
+        if with_dts:
+            hdr = _mux_pts_bytes(0x3, pts90) + _mux_pts_bytes(0x1, pts90)
+            flags2 = 0xC0  # PTS+DTS
+            pes_len = 0    # unbounded (allowed for video in TS)
+        else:
+            hdr = _mux_pts_bytes(0x2, pts90)
+            flags2 = 0x80  # PTS only
+            pes_len = 3 + len(hdr) + len(payload)
+        head = (bytes([0x00, 0x00, 0x01, stream_id]) +
+                struct.pack(">H", pes_len & 0xFFFF) +
+                bytes([0x80, flags2, len(hdr)]) + hdr)
+        return head + payload
+
+    def _emit(self, pid, body, pusi_first, pcr90=None):
+        """Split body into 188-byte TS packets with stuffing adaptation
+        fields; PCR (6 bytes) rides the first packet when requested."""
+        out = bytearray()
+        pos = 0
+        total = len(body)
+        first = True
+        while True:
+            remaining = total - pos
+            pusi = bool(pusi_first and first)
+            pcr = pcr90 if first else None
+            if pcr is not None:
+                af_len = 7
+                if remaining <= 176:
+                    af_len = max(7, 183 - remaining)
+                take = min(remaining, 183 - af_len)
+                af = bytes([af_len, 0x10]) + _mux_pcr_bytes(pcr)
+                if af_len > 8:
+                    af += b"\xff" * (af_len - 8)
+            elif remaining > 184:
+                af = b""
+                take = 184
+            elif remaining == 184:
+                af = b""
+                take = 184
+            elif remaining == 183:
+                af = bytes([1, 0x00])  # flags-only adaptation field
+                take = 182
+            else:
+                af_len = 183 - remaining
+                af = bytes([af_len, 0x00]) + b"\xff" * (af_len - 1)
+                take = remaining
+            afc = 0x30 if af else 0x10  # adaptation_field_control (already shifted)
+            out += bytes([0x47, (0x40 if pusi else 0) | (pid >> 8),
+                          pid & 0xFF, afc | self.cc[pid]])
+            self.cc[pid] = (self.cc[pid] + 1) & 0xF
+            out += af
+            out += body[pos:pos + take]
+            pos += take
+            first = False
+            if pos >= total:
+                break
+        return bytes(out)
+
+    # --- public feed ------------------------------------------------------
+    def add_video(self, au, rtp_ts, now):
+        pts = self._video_pts90(rtp_ts)
+        out = bytearray()
+        if now - self.last_psi >= 0.04:
+            out += self._psi()
+            self.last_psi = now
+        pcr = None
+        if now - self.last_pcr >= 0.04:
+            pcr = pts
+            self.last_pcr = now
+        out += self._emit(self.PID_VIDEO, self._pes(0xE0, au, pts, True),
+                          True, pcr)
+        return bytes(out)
+
+    def add_audio(self, adts, rtp_ts, now):
+        pts = self._audio_pts90(rtp_ts)
+        if (self.v_start_pts is not None
+                and pts < self.v_start_pts - self.LEAD_TRIM_90K):
+            return b""  # audio leads video by >200 ms: trim the lead
+        out = bytearray()
+        if now - self.last_psi >= 0.04:
+            out += self._psi()
+            self.last_psi = now
+        out += self._emit(self.PID_AUDIO, self._pes(0xC0, adts, pts, False),
+                          True)
+        return bytes(out)
+
+
+def _open_fifo_writer(path, gen):
+    """Open a FIFO for writing without ever blocking forever: retry
+    O_WRONLY|O_NONBLOCK until mpv is reading or the session generation
+    moves on (stop/crash). Returns a blocking fd or None."""
+    import fcntl
+    fd = None
+    while STATE.session_gen == gen:
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+            break
+        except OSError:
+            time.sleep(0.05)
+    if fd is None:
+        return None
+    try:
+        flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+        fcntl.fcntl(fd, fcntl.F_SETFL, flags & ~os.O_NONBLOCK)
+    except OSError:
+        pass
+    return fd
+
+
+def _write_all(fd, data):
+    view = memoryview(data)
+    while view:
+        n = os.write(fd, view)
+        view = view[n:]
+
+
+def _queue_live(kind, payload, rtp_ts):
+    q = STATE.live_queue
+    if q is None:
+        return
+    try:
+        q.put_nowait((kind, payload, rtp_ts, time.monotonic()))
+    except queue.Full:
+        pass  # extreme backlog only; Task-4 counters show if this bites
+
+
+def _ebml_size(n, width=None):
+    if width is None:
+        width = 1
+        while n >= (1 << (7 * width)) - 1 and width < 8:
+            width += 1
+    return (n | (1 << (7 * width))).to_bytes(width, "big")
+
+
+def _ebml_el(id_bytes, payload):
+    return id_bytes + _ebml_size(len(payload)) + payload
+
+
+def _ebml_uint(id_bytes, val):
+    body = b"\x00" if val == 0 else val.to_bytes((val.bit_length() + 7) // 8, "big")
+    return _ebml_el(id_bytes, body)
+
+
+def _ebml_str(id_bytes, s):
+    return _ebml_el(id_bytes, s.encode("ascii"))
+
+
+def _ebml_block(track, rel_ms, keyframe, payload):
+    body = (bytes([0x80 | track])
+            + int(rel_ms).to_bytes(2, "big", signed=True)
+            + bytes([0x80 if keyframe else 0x00]) + payload)
+    return _ebml_el(b"\xa3", body)
+
+
+def _parse_adts_hdr(hdr):
+    profile = (hdr[2] >> 6) & 0x03
+    sf_idx = (hdr[2] >> 2) & 0x0F
+    chan = ((hdr[2] & 0x01) << 2) | ((hdr[3] >> 6) & 0x03)
+    protection_absent = hdr[1] & 0x01
+    rates = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050,
+             16000, 12000, 11025, 8000, 7350]
+    rate = rates[sf_idx] if sf_idx < len(rates) else 44100
+    obj_type = profile + 1
+    asc = bytes([(obj_type << 3) | (sf_idx >> 1),
+                 ((sf_idx & 1) << 7) | ((chan or 2) << 3)])
+    return asc, rate, (chan or 2), (7 if protection_absent else 9)
+
+
+class MatroskaMuxer:
+    """Streaming Matroska: MJPEG video track (sparse card frames)
+    + AAC audio track, push-model for the live FIFO. mpv loadfiles
+    it ONCE per audio session; card swaps are new video blocks —
+    the audio channel is never reloaded (continuous playback).
+    Validated standalone on the Pi (ffprobe/mp4 thumbs) 2026-12-15."""
+
+    CLUSTER_MS = 5000
+    _UNKNOWN = b"\x01\xff\xff\xff\xff\xff\xff\xff"
+
+    def __init__(self, width=1920, height=1080):
+        self.width = width
+        self.height = height
+        self.cluster_start = None
+        self.pending = bytearray()
+        self._hdr_len = 7
+
+    def header(self, first_adts):
+        import struct as _struct
+        asc, rate, chans, self._hdr_len = _parse_adts_hdr(first_adts[:7])
+        ebml = _ebml_el(b"\x1a\x45\xdf\xa3",
+                        _ebml_uint(b"\x42\x86", 1) + _ebml_uint(b"\x42\xf7", 1)
+                        + _ebml_uint(b"\x42\xf2", 4) + _ebml_uint(b"\x42\xf3", 8)
+                        + _ebml_str(b"\x42\x82", "matroska")
+                        + _ebml_uint(b"\x42\x87", 4) + _ebml_uint(b"\x42\x85", 2))
+        info = _ebml_el(b"\x15\x49\xa9\x66",
+                        _ebml_uint(b"\x2a\xd7\xb1", 1000000)
+                        + _ebml_str(b"\x4d\x80", "castpanel"))
+        video = _ebml_el(b"\xae",
+                         _ebml_uint(b"\xd7", 1) + _ebml_uint(b"\x73\xc5", 1)
+                         + _ebml_uint(b"\x83", 1) + _ebml_uint(b"\x9c", 0)
+                         + _ebml_str(b"\x86", "V_MJPEG")
+                         + _ebml_uint(b"\xb0", self.width)
+                         + _ebml_uint(b"\xba", self.height)
+                         + _ebml_uint(b"\x23\xe3\x83", 1000000000))
+        audio_inner = _ebml_el(b"\xe1",
+                               _ebml_el(b"\xb5", _struct.pack(">d", float(rate)))
+                               + _ebml_uint(b"\x9f", chans))
+        audio = _ebml_el(b"\xae",
+                         _ebml_uint(b"\xd7", 2) + _ebml_uint(b"\x73\xc5", 2)
+                         + _ebml_uint(b"\x83", 2) + _ebml_uint(b"\x9c", 0)
+                         + _ebml_str(b"\x86", "A_AAC")
+                         + _ebml_el(b"\x63\xa2", asc)
+                         + audio_inner)
+        tracks = _ebml_el(b"\x16\x54\xae\x6b", video + audio)
+        segment = b"\x18\x53\x80\x67" + self._UNKNOWN
+        return ebml + segment + info + tracks
+
+    def _cluster_open(self, ts_ms):
+        self.cluster_start = ts_ms
+        self.pending += (b"\x1f\x43\xb6\x75" + self._UNKNOWN
+                         + _ebml_uint(b"\xe7", ts_ms))
+
+    def _emit(self, track, ts_ms, keyframe, payload):
+        if (self.cluster_start is None
+                or ts_ms - self.cluster_start >= self.CLUSTER_MS
+                or ts_ms < self.cluster_start):
+            if self.cluster_start is not None:
+                out = bytes(self.pending)
+                self.pending = bytearray()
+                self._cluster_open(ts_ms)
+                self.pending += _ebml_block(track, 0, keyframe, payload)
+                return out
+            self._cluster_open(ts_ms)
+        self.pending += _ebml_block(track, ts_ms - self.cluster_start,
+                                     keyframe, payload)
+        return b""
+
+    def audio_block(self, adts_frame, ts_ms):
+        return self._emit(2, ts_ms, False, adts_frame[self._hdr_len:])
+
+    def video_block(self, jpeg_bytes, ts_ms):
+        return self._emit(1, ts_ms, True, jpeg_bytes)
+
+    def flush(self):
+        out = bytes(self.pending)
+        self.pending = bytearray()
+        return out
+
+
+def _live_writer(gen, stop_evt, ts_mode, has_audio, synthetic_video=False):
+    """One writer thread per session: live.ts (muxed A/V) or live.aac
+    (audio-only ADTS). On EPIPE (mpv loadfiled away mid-session, e.g. a
+    now-playing card reload on track change) the writer reopens the
+    FIFO while this session generation is still current; session end
+    (generation move / stop event) terminates it. mpv itself is
+    systemd-owned and never respawned here (WH021)."""
+    path = LIVE_TS_FIFO if ts_mode else LIVE_MKV_FIFO
+    muxer = TsMuxer(has_audio, STATE.session_sample_rate) if ts_mode else None
+    if muxer is not None:
+        # synthetic_video (audio-only sessions): card frames are
+        # synthesised on the audio RTP clock itself, so there is
+        # no pipeline skew to compensate — the +350 ms screen-cast
+        # delay would be false A/V skew and mpv paces/jumps to it.
+        muxer.a_delay90 = (0 if synthetic_video
+                           else int(STATE.audio_delay_ms * 90))
+    t0 = time.monotonic()
+    while STATE.session_gen == gen and not stop_evt.is_set():
+        fd = _open_fifo_writer(path, gen)
+        if fd is None:
+            return
+        log("live writer open (%s, gen=%d)" % ("live.ts" if ts_mode else "live.mkv", gen))
+        try:
+            # Grow the FIFO to 1 MiB: a 1080p card PES (~112 KB)
+            # exceeds the 64 KB default pipe buffer, so the single
+            # writer thread blocked mid-PES and starved audio
+            # (playback stall/jump at keepalive cadence — self-test).
+            import fcntl
+            fcntl.fcntl(fd, 1032, 1048576)  # F_SETPIPE_SZ
+        except Exception:
+            pass
+        hdr_sent = False
+        pending_img = None
+        last_a_rtp = None
+        last_a_wall = time.monotonic()
+        last_au = None
+        last_v_wall = 0.0
+        bootstrap_done = False
+        ka_pool = None
+        ka_idx = 0
+        if ts_mode:
+            # Initial card AU (encoded by to_audio_png): emitted
+            # with the first audio frame at that frame's rtp_ts
+            # so A/V share the phone's RTP clock epoch.
+            pending_img = getattr(STATE, "card_au", None)
+            STATE.card_au = None
+        if not ts_mode:
+            muxer = MatroskaMuxer()
+            pending_img = STATE.card_jpeg
+            STATE.card_jpeg = None
+        try:
+            while STATE.session_gen == gen and not stop_evt.is_set():
+                try:
+                    kind, payload, rtp_ts, t_enq = STATE.live_queue.get(timeout=0.25)
+                except queue.Empty:
+                    continue
+                now = time.monotonic()
+                if ts_mode:
+                    if kind == "a" and not muxer.has_audio:
+                        # Audio joined a video-first session (merged RTSP
+                        # tracks): declare the PID from the next PMT (<=40ms).
+                        muxer.has_audio = True
+                        log("live.ts: audio track joined mid-session")
+                    if kind == "a":
+                        last_a_rtp = rtp_ts
+                        last_a_wall = now
+                    if kind == "v":
+                        data = muxer.add_video(payload, rtp_ts, now)
+                        last_v_wall = now
+                    elif kind == "img":
+                        # Card AU: synthesize rtp_ts on the audio
+                        # clock (48 kHz RTP) so its PTS lands at
+                        # 'now' in stream time; audio untouched.
+                        # synth in 90 kHz video-RTP units: the muxer
+                        # adds video deltas raw (phone H264 RTP is
+                        # 90 kHz); audio-clock ticks must convert
+                        # (else video runs at 48/90 = 0.53x and mpv
+                        # sync-drops half the audio — self-test).
+                        synth = (last_a_rtp * 90000 // 48000
+                                 + int((now - last_a_wall) * 90000)
+                                 if last_a_rtp is not None else 0)
+                        seg = (payload if isinstance(payload, (list, tuple))
+                               else [payload])
+                        data = muxer.add_video(seg[0], synth, now)
+                        last_au = seg[0]
+                        ka_pool = list(seg)  # whole segment incl IDR: P-only cycling rewinds frame_num -> progressive still corruption
+                        ka_idx = 0
+                        last_v_wall = now
+                    else:
+                        data = muxer.add_audio(payload, rtp_ts, now)
+                    if (kind == "a" and not bootstrap_done
+                            and pending_img is None and last_au is None):
+                        # Bootstrap burst: repeat the startup card
+                        # AU at 10 fps for the first 2 s of stream
+                        # time. mpv will not start playback on zero-
+                        # to-one video frames (self-tests: stuck
+                        # (Buffering) ~7 s, then jump-cut); a dense
+                        # frame burst at pts 0 starts it at ~0.
+                        bootstrap_done = True
+                        bau = getattr(STATE, "bootstrap_au", None)
+                        if bau:
+                            bseg = (bau if isinstance(bau, (list, tuple))
+                                    else [bau] * 21)
+                            base90 = rtp_ts * 90000 // 48000
+                            burst = b""
+                            for i, bframe in enumerate(bseg):
+                                burst += muxer.add_video(
+                                    bframe, base90 + i * 9000, now)
+                            # after the first audio PES: byte order
+                            # audio-first lets mpv select both tracks
+                            # at start (burst-first started video-only
+                            # playback; late audio never auto-selected)
+                            data = data + burst
+                            last_au = bseg[0]
+                            ka_pool = list(bseg)  # incl IDR (frame_num-safe cycle)
+                            ka_idx = 0
+                            last_v_wall = now
+                    if pending_img is not None and kind == "a":
+                        # First audio frame: lead with the initial
+                        # card AU at this frame's timestamp.
+                        pseg = (pending_img if isinstance(pending_img, (list, tuple))
+                                else [pending_img])
+                        data = muxer.add_video(pseg[0], rtp_ts * 90000 // 48000, now) + data
+                        last_au = pseg[0]
+                        ka_pool = list(pseg)
+                        ka_idx = 0
+                        last_v_wall = now
+                        pending_img = None
+                    elif (kind == "a" and last_au is not None
+                            and now - last_v_wall >= 1.0):
+                        # Keepalive: mpv will not start/keep sync on
+                        # a sparse video track (self-tests
+                        # 2026-12-15: one IDR then silence =
+                        # (Buffering) forever; 1 fps repeat of the
+                        # same AU starts instantly). Audio untouched.
+                        kau = last_au
+                        if ka_pool:
+                            kau = ka_pool[ka_idx % len(ka_pool)]
+                            ka_idx += 1
+                        data = muxer.add_video(kau, rtp_ts * 90000 // 48000, now) + data
+                        last_v_wall = now
+                elif kind == "img":
+                    # Card frame for the Matroska video track: mpv
+                    # swaps the picture at this timestamp; the audio
+                    # channel is never touched (continuous playback).
+                    if hdr_sent:
+                        data = (muxer.video_block(payload, int((t_enq - t0) * 1000))
+                                + muxer.flush())
+                    else:
+                        pending_img = payload
+                        data = b""
+                else:
+                    if not hdr_sent:
+                        _write_all(fd, muxer.header(payload))
+                        hdr_sent = True
+                        if pending_img:
+                            _write_all(fd, muxer.video_block(
+                                pending_img, int((t_enq - t0) * 1000)) + muxer.flush())
+                            pending_img = None
+                    data = (muxer.audio_block(payload, int((t_enq - t0) * 1000))
+                            + muxer.flush())
+                if data:
+                    _write_all(fd, data)
+                    if STATE is not None:
+                        # WH022 counters: push-to-sink latency EMA (enqueue
+                        # -> FIFO write complete), surfaced in [stats].
+                        dt = int((time.monotonic() - t_enq) * 1000)
+                        old = STATE.rtp_stats.get("pushMs", 0)
+                        STATE.rtp_stats["pushMs"] = dt if not old else int(old * 0.9 + dt * 0.1)
+        except (BrokenPipeError, OSError) as exc:
+            log("live writer pipe broken (%s); reopening if session alive" % exc)
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        time.sleep(0.2)
+
+
+def begin_rtsp_session(tracks, stop_evt):
+    """PLAY transitions (WH021): writers first (FIFO opens unblock when
+    mpv loadfiles), then connecting screen (video) or now-playing
+    still + audio-add (audio-only). Caller holds CAST_LOCK."""
+    STATE.session_gen += 1
+    gen = STATE.session_gen
+    STATE.live_queue = queue.Queue(maxsize=4096)
+    STATE.live_started = False
+    STATE.card_pushed_key = None
+    if 1 in tracks:
+        threading.Thread(target=_live_writer,
+                         args=(gen, stop_evt, True, 0 in tracks),
+                         daemon=True, name="live-ts").start()
+        to_connecting("RTSP PLAY media=%s" % STATE.session_media)
+    elif 0 in tracks:
+        threading.Thread(target=_live_writer,
+                         args=(gen, stop_evt, True, True, True),
+                         daemon=True, name="live-aac").start()
+        # Async: loadfile + audio-add verify can take seconds (mpv
+        # settle race); PLAY must respond immediately or the phone
+        # read-times-out, retries SETUP, and each retry replaces the
+        # session forever (field 2026-12-15 17:09, 'RTSP read timed
+        # out retrying' loop). RTP frames queue meanwhile.
+        def _audio_start(gen=gen):
+            if STATE.session_gen == gen:
+                to_audio_png()
+        threading.Thread(target=_audio_start, daemon=True,
+                         name="audio-start").start()
+
+
+class RtpDepacketizer:
+    """RFC 3640 AAC-hbr: reassemble AU fragments (single AU per packet
+    from our client). Yields (frame, rtp_ts); sequence-gap counters
+    (WH021 Task 4: loss %) accumulate in self.stats."""
+
+    def __init__(self):
+        self.frag = bytearray()
+        self.expect = None
+        self.frag_ts = 0
+        self.last_seq = None
+        self.stats = {"aPackets": 0, "aLost": 0}
+
+    def feed(self, packet):
+        frames = []
+        if len(packet) < 12 or (packet[1] & 0x7F) != 96:
+            return frames
+        self.stats["aPackets"] += 1
+        seq = struct.unpack(">H", packet[2:4])[0]
+        rtp_ts = struct.unpack(">I", packet[4:8])[0]
+        if self.last_seq is not None and seq != self.last_seq:
+            gap = (seq - self.last_seq - 1) & 0xFFFF
+            if gap:
+                self.stats["aLost"] += gap
+                if self.expect is not None:
+                    self.frag = bytearray()  # torn AU: drop the remainder
+                    self.expect = None
+        self.last_seq = seq
+        cc = packet[0] & 0x0F
+        hlen = 12 + 4 * cc
+        if packet[0] & 0x10:  # extension header present
+            if len(packet) < hlen + 4:
+                return frames
+            ext_words = struct.unpack(">H", packet[hlen + 2:hlen + 4])[0]
+            hlen += 4 + 4 * ext_words
+        payload = packet[hlen:]
+        if len(payload) < 2:
+            return frames
+        au_bits = struct.unpack(">H", payload[:2])[0]
+        if au_bits >= 16:
+            if au_bits != 16:
+                log("RTP AU-headers-length", au_bits, "(only single-AU handled)")
+            au = payload[2:4]
+            self.expect = ((au[0] & 0x1F) << 8) | au[1]
+            self.frag_ts = rtp_ts
+            self.frag = bytearray(payload[4:])
+        else:
+            self.frag += payload
+        if self.expect is not None and len(self.frag) >= self.expect:
+            frames.append((bytes(self.frag[:self.expect]), self.frag_ts))
+            self.frag = bytearray()
+            self.expect = None
+        return frames
+
+
+_IDR_REQ_LOCK = threading.Lock()
+_IDR_REQ_LAST = [0.0]
+
+
+def _maybe_request_idr():
+    """WH022/Luch loss recovery: on RTP loss the Pi asks the phone
+    for an IDR over the WS control channel (rate-limited 1/s). The
+    depacketizer drops AUs until that IDR lands. Bitrate is never
+    touched; recovery is whole-GOP clean."""
+    now = time.monotonic()
+    with _IDR_REQ_LOCK:
+        if now - _IDR_REQ_LAST[0] < 1.0:
+            return
+        _IDR_REQ_LAST[0] = now
+    sender = STATE.ws_sender if STATE is not None else None
+    if sender is not None:
+        try:
+            sender({"type": "request_idr"})
+        except Exception:
+            pass
+
+
+class H264Depacketizer:
+    """RFC 3984 H.264 depacketizer (WH020 V02): single NAL, FU-A and STAP-A
+    reassembly; (access_unit_annexb, rtp_ts) is emitted on the marker bit
+    (all packets of an AU share one RTP timestamp). WH021 Task-4 loss
+    counters: packets / lost packets / gap events / dropped AUs."""
+
+    def __init__(self):
+        self.au = bytearray()
+        self.frag = bytearray()
+        self.frag_type = None
+        self.last_seq = None
+        self.tainted = False
+        self.dropped_au = 0
+        self.packets = 0
+        self.lost_packets = 0
+        self.gap_events = 0
+        self.broken = False  # WH022: after loss, drop until next IDR
+        self.idr_seen = 0
+
+    @staticmethod
+    def _nal_bytes(payload):
+        return b"\x00\x00\x00\x01" + payload
+
+    @staticmethod
+    def _au_has_idr(au):
+        # Annex-B scan: any NAL with unit_type 5 (slice IDR) in this AU.
+        i = au.find(b"\x00\x00\x00\x01")
+        while i != -1:
+            if i + 4 < len(au) and (au[i + 4] & 0x1F) == 5:
+                return True
+            i = au.find(b"\x00\x00\x00\x01", i + 4)
+        return False
+
+    def _flush(self, out, rtp_ts):
+        if not self.au:
+            return
+        au = bytes(self.au)
+        self.au = bytearray()
+        if self._au_has_idr(au):
+            self.idr_seen += 1
+            self.broken = False
+            out.append((au, rtp_ts))
+        elif self.broken:
+            # WH022/Luch: after packet loss, frames referencing the
+            # lost picture are corrupt (the pixelation symptom) —
+            # drop whole AUs until the next IDR; mpv freezes the last
+            # good frame. Never play corrupt frames.
+            self.dropped_au += 1
+        else:
+            out.append((au, rtp_ts))
+
+    def feed(self, packet):
+        out = []
+        if len(packet) < 12 or (packet[1] & 0x7F) != 96:
+            return out
+        self.packets += 1
+        cc = packet[0] & 0x0F
+        hlen = 12 + 4 * cc
+        if packet[0] & 0x10:
+            if len(packet) < hlen + 4:
+                return out
+            ext_words = struct.unpack(">H", packet[hlen + 2:hlen + 4])[0]
+            hlen += 4 + 4 * ext_words
+        payload = packet[hlen:]
+        if not payload:
+            return out
+        # Sequence-gap handling (field finding: bursty 6 Mbps IDR over wlan
+        # lost ~half the AUs; emitting partial AUs produced macroblock
+        # stripe corruption on the TV). A gap mid-AU taints the AU under
+        # assembly: it is dropped whole at the marker so mpv conceals by
+        # repeating the previous frame instead of decoding torn slices.
+        # A gap between AUs (au empty, no fragment open) resyncs cleanly.
+        seq = struct.unpack(">H", packet[2:4])[0]
+        rtp_ts = struct.unpack(">I", packet[4:8])[0]
+        if self.last_seq is not None:
+            if seq == self.last_seq:
+                return out  # duplicate packet
+            if seq != (self.last_seq + 1) & 0xFFFF:
+                self.gap_events += 1
+                self.lost_packets += (seq - self.last_seq - 1) & 0xFFFF
+                self.broken = True  # reference chain lost: drop-until-IDR
+                _maybe_request_idr()
+                if self.au or self.frag_type is not None:
+                    self.tainted = True
+                self.frag = bytearray()
+                self.frag_type = None
+        self.last_seq = seq
+        nal_type = payload[0] & 0x1F
+        marker = bool(packet[1] & 0x80)
+        if 1 <= nal_type <= 23:
+            self.au += self._nal_bytes(payload)
+        elif nal_type == 24:  # STAP-A: 1-byte header + [size16 + NAL]*
+            off = 1
+            while off + 2 <= len(payload):
+                size = struct.unpack(">H", payload[off:off + 2])[0]
+                off += 2
+                if size == 0 or off + size > len(payload):
+                    break
+                self.au += self._nal_bytes(payload[off:off + size])
+                off += size
+        elif nal_type == 28:  # FU-A
+            if len(payload) < 2:
+                return out
+            fu_header = payload[1]
+            start = bool(fu_header & 0x80)
+            end = bool(fu_header & 0x40)
+            frag_type = fu_header & 0x1F
+            if start:
+                self.frag = bytearray()
+                self.frag_type = frag_type
+                self.frag.append((payload[0] & 0xE0) | frag_type)
+            if self.frag_type == frag_type:
+                self.frag += payload[2:]
+            if end:
+                self.au += self._nal_bytes(bytes(self.frag))
+                self.frag = bytearray()
+                self.frag_type = None
+        else:
+            log("H264 depacketizer: unsupported NAL type %d" % nal_type)
+        if marker:
+            if self.tainted:
+                self.au = bytearray()
+                self.tainted = False
+                self.dropped_au += 1
+            else:
+                self._flush(out, rtp_ts)
+        return out
+
+
+def end_cast_session(reason, evt=None):
+    """Idempotent cast teardown (WH021): stop session writers, then
+    loadfile idle in the SAME mpv process. Never kills/spawns mpv —
+    that kill/respawn at session boundaries was the terminal flash
+    (PLAN 4.5). Inline link-flag clearing: CAST_LOCK is non-reentrant
+    and stop_link_player acquires it."""
+    with CAST_LOCK:
+        if evt is not None and STATE.rtp_stop_evt is not evt:
+            return  # superseded by a newer session
+        evt_to_stop = evt or STATE.rtp_stop_evt
+        STATE.casting = False
+        STATE.rtp_stop_evt = None
+        if evt_to_stop is not None:
+            evt_to_stop.set()
+        STATE.session_gen += 1  # live writers wind down (EPIPE on loadfile)
+        STATE.video_active = False
+        STATE.session_tracks = set()
+        STATE.tracks_looping = set()
+        STATE.link_active = False
+        STATE.link_skip = []
+        STATE.link_title = ""
+        to_idle("session end: %s" % reason)
+        log("cast session ended (%s); audioFrames=%d videoFrames=%d"
+            % (reason, STATE.audio_frames, STATE.video_frames))
+        # WH015 section 3 honesty: on RTP-timeout / player-crash death
+        # the phone must NOTICE (OPTIONS keepalives against the idle
+        # server once made the phone show LIVE forever). Closing the
+        # RTSP TCP makes the phone's acknowledged keepalive fail ->
+        # session marked broken -> reconnect/re-PLAY.
+        if ("timeout" in reason or "crash" in reason) and STATE.rtsp_conn is not None:
+            dead_conn = STATE.rtsp_conn
+            STATE.rtsp_conn = None
+            try:
+                dead_conn.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                dead_conn.close()
+            except OSError:
+                pass
+            log("RTSP conn closed (%s); phone will reconnect" % reason)
+
+
+class RtspServer(threading.Thread):
+    """Audio-only RTSP publisher endpoint + RTP/UDP receiver (single session)."""
+
+    def __init__(self, state: ReceiverState):
+        super().__init__(daemon=True, name="rtsp")
+        self.state = state
+
+    def run(self):
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            srv.bind(("0.0.0.0", self.state.rtsp_port))
+            srv.listen(4)
+        except OSError as exc:
+            log("RTSP bind failed (continuing without Lane B):", exc)
+            return
+        log("RTSP on 0.0.0.0:%d (audio-only, RTP/AVP 96)" % self.state.rtsp_port)
+        while True:
+            try:
+                conn, addr = srv.accept()
+            except OSError:
+                continue
+            threading.Thread(target=self._handle_conn, args=(conn, addr), daemon=True).start()
+
+    # -- helpers -------------------------------------------------------------
+    @staticmethod
+    def _respond(conn, code, cseq, extra_headers=(), body=b""):
+        lines = ["RTSP/1.0 %d OK" % code, "CSeq: %s" % cseq]
+        lines.extend(extra_headers)
+        if body:
+            lines.append("Content-Type: application/sdp")
+            lines.append("Content-Length: %d" % len(body))
+        conn.sendall(("\r\n".join(lines) + "\r\n\r\n").encode() + body)
+
+    def _sdp(self, sample_rate=48000, media="a", sps_b64="", pps_b64=""):
+        ip = primary_ip()
+        sf_index = AAC_SF_INDEX.get(sample_rate, 3)
+        if sf_index not in AAC_SF_INDEX.values():
+            sample_rate = 48000
+            sf_index = 3
+        # AAC-LC AudioSpecificConfig: objectType(5)=2, samplingIndex(4), channelConfig(4)=2.
+        config = ((2 << 11) | (sf_index << 7) | (2 << 3)) & 0xFFFF
+        lines = [
+            "v=0",
+            "o=- 0 0 IN IP4 %s" % ip,
+            "s=CastPanel",
+            "c=IN IP4 %s" % ip,
+            "t=0 0",
+            "a=tool:castpanel-receiverd",
+        ]
+        if media in ("a", "av"):
+            lines += [
+                "m=audio %d RTP/AVP 96" % self.state.rtp_port,
+                "b=AS:192",
+                "a=rtpmap:96 MPEG4-GENERIC/%d/2" % sample_rate,
+                "a=fmtp:96 streamtype=5;profile-level-id=1;mode=AAC-hbr;"
+                "sizelength=13;indexlength=3;indexdeltalength=3;config=%04X" % config,
+                "a=control:trackID=0",
+            ]
+        if media in ("v", "av"):
+            # WH020 V01: H264/90000 PT96; sprop-parameter-sets carries the
+            # phone's SPS/PPS (sent in-band by the encoder too — belt+braces).
+            fmtp = "a=fmtp:96 packetization-mode=1"
+            if sps_b64 and pps_b64:
+                fmtp += ";sprop-parameter-sets=%s,%s" % (sps_b64, pps_b64)
+            lines += [
+                "m=video %d RTP/AVP 96" % (self.state.rtp_port + 2),
+                "b=AS:2500",
+                "a=rtpmap:96 H264/90000",
+                fmtp,
+                "a=control:trackID=1",
+            ]
+        return ("\r\n".join(lines) + "\r\n").encode()
+
+    def _video_rtp_loop(self, udp_sock, stop_evt):
+        # WH021: depacketize -> muxer queue -> the ONE mpv. The recv
+        # thread never blocks on the FIFO (writer thread owns it; the
+        # old design blocked here and overflowed the socket buffer).
+        # No player respawn: mpv is systemd-owned; a crash lands on
+        # idle via mpv_health_loop. First AU: connecting -> live.ts.
+        dep = H264Depacketizer()
+        last = time.time()
+        first_at = None
+        while not stop_evt.is_set():
+            try:
+                data, _addr = udp_sock.recvfrom(65535)
+            except socket.timeout:
+                if not stop_evt.is_set() and time.time() - last > 10:
+                    log("video RTP timeout (no packets for 10s); ending cast session")
+                    end_cast_session("video RTP timeout", evt=stop_evt)
+                    return
+                continue
+            except OSError:
+                return
+            last = time.time()
+            STATE.last_frame_ts = last
+            for au, rtp_ts in dep.feed(data):
+                STATE.video_frames += 1
+                if first_at is None:
+                    first_at = time.time()
+                    log("first H264 access unit received from phone")
+                if not STATE.live_started:
+                    STATE.live_started = True
+                    to_live_video()
+                _queue_live("v", au, rtp_ts)
+                if STATE.video_frames % 250 == 0:
+                    log("RTP/H264 access units received:", STATE.video_frames,
+                        "stats:", STATE.rtp_stats)
+            STATE.rtp_stats["vPackets"] = dep.packets
+            STATE.rtp_stats["vLost"] = dep.lost_packets
+            STATE.rtp_stats["vGapEvents"] = dep.gap_events
+            STATE.rtp_stats["vDroppedAu"] = dep.dropped_au
+            STATE.rtp_stats["vIdr"] = dep.idr_seen
+        try:
+            udp_sock.close()
+        except OSError:
+            pass
+
+    def _rtp_loop(self, udp_sock, stop_evt):
+        dep = RtpDepacketizer()
+        last = time.time()
+        first_at = None
+        while not stop_evt.is_set():
+            try:
+                data, _addr = udp_sock.recvfrom(4096)
+            except socket.timeout:
+                if not stop_evt.is_set() and time.time() - last > 4:
+                    if STATE.video_active:
+                        log("audio RTP timeout (4s); merged session: video continues")
+                        return
+                    log("RTP timeout (no packets for 4s); ending cast session")
+                    end_cast_session("RTP timeout", evt=stop_evt)
+                    return
+                continue
+            except OSError:
+                return
+            last = time.time()
+            STATE.last_frame_ts = last
+            for frame, rtp_ts in dep.feed(data):
+                if first_at is None:
+                    first_at = time.time()
+                    log("first AAC frame received from phone")
+                adts = (_adts_header(len(frame),
+                                     AAC_SF_INDEX.get(STATE.session_sample_rate, 3))
+                        + frame)
+                _queue_live("a", adts, rtp_ts)
+                _lvl = sum(abs(b - 128) for b in frame) / max(1, len(frame))
+                STATE.audio_level = STATE.audio_level * 0.85 + (_lvl / 64.0) * 0.15
+                STATE.audio_frames += 1
+                if STATE.audio_frames % 250 == 0:
+                    log("RTP/ADTS frames received:", STATE.audio_frames)
+            STATE.rtp_stats["aPackets"] = dep.stats["aPackets"]
+            STATE.rtp_stats["aLost"] = dep.stats["aLost"]
+        try:
+            udp_sock.close()
+        except OSError:
+            pass
+
+    # -- per-connection ------------------------------------------------------
+    def _handle_conn(self, conn, addr):
+        STATE.rtsp_conn = conn
+        owns_cast = False
+        my_evt = None
+        session_id = secrets.token_hex(8)
+        sample_rate = 48000
+        conn_media = "a"
+        conn_tracks = set()
+        rfile = conn.makefile("rb")
+        try:
+            while True:
+                first = rfile.readline()
+                if not first:
+                    break
+                parts = first.decode("utf-8", "replace").strip().split()
+                if len(parts) < 2:
+                    continue
+                method, url = parts[0], parts[1]
+                headers = {}
+                header_bytes = 0
+                while True:
+                    line = rfile.readline(8192)
+                    header_bytes += len(line)
+                    if header_bytes > 16384:  # WH017 E09: >16 KB RTSP header rejected (our client sends <1 KB)
+                        log("RTSP header too large from %s; closing" % (addr,))
+                        return
+                    if not line or line in (b"\r\n", b"\n"):
+                        break
+                    text = line.decode("utf-8", "replace").strip()
+                    if ":" in text:
+                        k, v = text.split(":", 1)
+                        headers[k.strip().lower()] = v.strip()
+                if "cseq" not in headers:  # WH017 U10/E09: CSeq is REQUIRED on every request
+                    log("RTSP missing CSeq from %s; 400" % (addr,))
+                    self._respond(conn, 400, "0", ["Content-Length: 0"])
+                    continue
+                cseq = headers.get("cseq", "0")
+                log("RTSP %s %s from %s" % (method, url, addr))
+                if method == "OPTIONS":
+                    self._respond(conn, 200, cseq,
+                                  ["Public: OPTIONS, DESCRIBE, SETUP, PLAY, PAUSE, TEARDOWN"])
+                elif method == "DESCRIBE":
+                    try:
+                        advertised = int(headers.get("x-castpanel-sample-rate", "48000"))
+                    except ValueError:
+                        advertised = 48000
+                    sample_rate = advertised if advertised in AAC_SF_INDEX else 48000
+                    # WH020: media selection + SPS/PPS arrive as DESCRIBE
+                    # headers (X-CastPanel-Media: a|v|av; -SPS/-PPS base64).
+                    media_hdr = headers.get("x-castpanel-media", "a").strip().lower()
+                    conn_media = media_hdr if media_hdr in ("a", "v", "av") else "a"
+                    sps_b64 = headers.get("x-castpanel-sps", "").strip()
+                    pps_b64 = headers.get("x-castpanel-pps", "").strip()
+                    for candidate in (sps_b64, pps_b64):
+                        if candidate:
+                            try:
+                                base64.b64decode(candidate, validate=True)
+                            except Exception:
+                                sps_b64 = pps_b64 = ""
+                                break
+                    if sps_b64:
+                        STATE.video_sps_b64 = sps_b64
+                        STATE.video_pps_b64 = pps_b64
+                    self._respond(conn, 200, cseq,
+                                  body=self._sdp(sample_rate, conn_media, sps_b64, pps_b64))
+                elif method == "SETUP":
+                    # T-26: a second concurrent session is refused while frames
+                    # are actively flowing from another owner. A reconnecting
+                    # phone (frames stale >3 s, e.g. after Wi-Fi loss) replaces.
+                    fresh = STATE.casting and (time.time() - STATE.last_frame_ts) < 3.0
+                    if fresh and STATE.rtsp_owner and STATE.rtsp_owner != addr[0]:
+                        log("RTSP SETUP refused (busy): %s while %s is streaming" % (addr, STATE.rtsp_owner))
+                        self._respond(conn, 503, cseq, ["Session: %s" % session_id])
+                        continue
+                    if (STATE.casting and STATE.rtsp_owner == addr[0]
+                            and 1 in STATE.session_tracks
+                            and (time.time() - STATE.last_frame_ts) < 3.0):
+                        # Same owner adding its audio track to the live
+                        # video session: keep the session (PLAY merges).
+                        log("RTSP SETUP merge (same owner, live TS session kept): %s" % (addr,))
+                    else:
+                        end_cast_session("new RTSP session replaces old")
+                    track_id = 1 if "trackid=1" in url.lower() else 0
+                    conn_tracks.add(track_id)
+                    base_port = self.state.rtp_port + 2 * track_id
+                    transport = "RTP/AVP;unicast;client_port=%s;server_port=%d-%d" % (
+                        headers.get("transport", "").split("client_port=")[-1].split(";")[0] or "0-0",
+                        base_port, base_port + 1)
+                    self._respond(conn, 200, cseq,
+                                  ["Transport: " + transport,
+                                   "Session: %s;timeout=60" % session_id])
+                elif method == "PLAY":
+                    tracks = set(conn_tracks) or {0}
+                    spawn_tracks = tracks
+                    with CAST_LOCK:
+                        merged = (STATE.casting and STATE.rtsp_owner == addr[0]
+                                  and STATE.rtp_stop_evt is not None
+                                  and 1 in STATE.session_tracks
+                                  and not (tracks & STATE.tracks_looping))
+                        if merged:
+                            # Audio track joins the live video session: same
+                            # owner, same muxer, same stop event — no reset,
+                            # no reload, video never blinks.
+                            STATE.session_tracks |= tracks
+                            STATE.tracks_looping |= tracks
+                            my_evt = STATE.rtp_stop_evt
+                            owns_cast = True
+                            log("RTSP PLAY merge: tracks %s joined live session"
+                                % sorted(tracks))
+                        else:
+                            # RTSP takeover beats a link session. Flags are
+                            # cleared inline (CAST_LOCK is non-reentrant);
+                            # the ONE mpv just loadfiles the next screen.
+                            STATE.link_active = False
+                            STATE.link_skip = []
+                            STATE.link_title = ""
+                            STATE.casting = True
+                            STATE.rtsp_owner = addr[0]
+                            STATE.session_sample_rate = sample_rate
+                            STATE.session_media = conn_media
+                            STATE.audio_frames = 0
+                            STATE.video_frames = 0
+                            STATE.rtp_stats = {"vPackets": 0, "vLost": 0,
+                                               "vGapEvents": 0, "vDroppedAu": 0,
+                                               "aPackets": 0, "aLost": 0,
+                                               "vIdr": 0, "pushMs": 0}
+                            STATE.session_tracks = set(tracks)
+                            STATE.tracks_looping = set(tracks)
+                            my_evt = threading.Event()
+                            STATE.rtp_stop_evt = my_evt
+                            owns_cast = True
+                            begin_rtsp_session(tracks, my_evt)
+                            if 1 in tracks:
+                                STATE.video_active = True
+                    for track_id in sorted(spawn_tracks):
+                        base_port = self.state.rtp_port + 2 * track_id
+                        udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                        udp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                        # 4 MB recv buffer (rmem_max): default 208 KB overflowed
+                        # on any recv-thread stall -> RcvbufErrors storm +
+                        # smeared video (field finding, /proc/net/snmp).
+                        try:
+                            udp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
+                        except OSError:
+                            pass
+                        try:
+                            # Bind wildcard always. primary_ip() flips
+                            # between eth0/wlan0 on this dual-homed Pi
+                            # (wlan0 address comes and goes), so a socket
+                            # bound to one iface address missed every
+                            # packet sent to the SDP-advertised other
+                            # address (field: vPkt=0 reconnect loops).
+                            udp_sock.bind(("0.0.0.0", base_port))
+                        except OSError as exc:
+                            log("RTP bind failed (track %d):" % track_id, exc)
+                            udp_sock = None
+                        if udp_sock is not None:
+                            udp_sock.settimeout(1.0)
+                            loop = self._rtp_loop if track_id == 0 else self._video_rtp_loop
+                            threading.Thread(target=loop, args=(udp_sock, my_evt),
+                                             daemon=True, name="rtp-%d" % track_id).start()
+                    self._respond(conn, 200, cseq,
+                                  ["Session: " + session_id, "Range: npt=0.000-"])
+                    log("RTSP PLAY: media=%s tracks=%s, RTP on %d/%d (one mpv, IPC transitions)"
+                        % (conn_media, sorted(tracks),
+                           self.state.rtp_port, self.state.rtp_port + 2))
+                elif method == "PAUSE":
+                    self._respond(conn, 200, cseq, ["Session: " + session_id])
+                elif method == "TEARDOWN":
+                    self._respond(conn, 200, cseq, ["Session: " + session_id])
+                    end_cast_session("RTSP TEARDOWN", evt=my_evt)
+                    owns_cast = False
+                    break
+                else:
+                    self._respond(conn, 501, cseq)
+        except (OSError, ValueError) as exc:
+            log("RTSP conn error:", exc)
+        finally:
+            if STATE.rtsp_conn is conn:
+                STATE.rtsp_conn = None
+            if owns_cast:
+                end_cast_session("RTSP TCP closed", evt=my_evt)
+            try:
+                rfile.close()
+                conn.close()
+            except OSError:
+                pass
+
+
+# ---------------------------------------------------------------- TV remote keys (mpv lua -> phone)
+
+LUA_SCRIPT = """
+local KEYS = "/tmp/castpanel-remote.keys"
+local function emit(k)
+  local f = io.open(KEYS, "a")
+  if f then f:write(k .. "\\n") f:close() end
+end
+local function toggle() mp.commandv("cycle", "pause") emit("toggle") end
+local function nxt() emit("next") end
+local function prv() emit("previous") end
+local function safe(name, fn) pcall(mp.add_key_binding, name, "cp_" .. name, fn) end
+safe("p", toggle)
+safe("XF86AudioPlay", toggle)
+safe("n", nxt)
+safe("XF86AudioNext", nxt)
+safe("b", prv)
+safe("XF86AudioPrev", prv)
+"""
+
+
+def install_lua_script():
+    try:
+        script_dir = os.path.expanduser("~/.config/mpv/scripts")
+        os.makedirs(script_dir, exist_ok=True)
+        path = os.path.join(script_dir, "castpanel-keys.lua")
+        current = None
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as fh:
+                current = fh.read()
+        if current != LUA_SCRIPT:
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(LUA_SCRIPT)
+            log("installed mpv remote-key lua script")
+    except OSError as exc:
+        log("lua script install failed:", exc)
+
+
+def forward_media_key(key):
+    sender = STATE.ws_sender if STATE else None
+    log("TV-side remote key:", key, "-> phone" if sender else "(no phone connected)")
+    if sender:
+        try:
+            sender({"type": "media_key", "key": key})
+        except Exception as exc:  # stale socket
+            log("media_key forward failed:", exc)
+
+
+def remote_keys_loop():
+    offset = 0
+    while True:
+        time.sleep(0.3)
+        try:
+            size = os.path.getsize(REMOTE_KEYS_PATH)
+        except OSError:
+            continue
+        if size < offset:
+            offset = 0
+        if size > offset:
+            try:
+                with open(REMOTE_KEYS_PATH, "r", encoding="utf-8") as fh:
+                    fh.seek(offset)
+                    data = fh.read()
+                    offset = fh.tell()
+            except OSError:
+                continue
+            for line in data.splitlines():
+                key = line.strip()
+                if key:
+                    forward_media_key(key)
+
+
+def code_rotation_loop():
+    while True:
+        time.sleep(CODE_ROTATION_SECONDS)
+        try:
+            STATE.rotate_code()
+        except Exception as exc:
+            log("code rotation failed:", exc)
+
+
+# ---------------------------------------------------------------- HTTP + WS
+
+def ws_frame(payload, opcode=1):
+    header = bytearray([0x80 | opcode])
+    n = len(payload)
+    if n < 126:
+        header.append(n)
+    elif n < 65536:
+        header.append(126)
+        header += struct.pack(">H", n)
+    else:
+        header.append(127)
+        header += struct.pack(">Q", n)
+    return bytes(header) + payload
+
+
+def read_ws_frame(rfile):
+    head = rfile.read(2)
+    if len(head) < 2:
+        return None, None
+    fin = head[0] & 0x80
+    opcode = head[0] & 0x0F
+    masked = head[1] & 0x80
+    length = head[1] & 0x7F
+    if length == 126:
+        length = struct.unpack(">H", rfile.read(2))[0]
+    elif length == 127:
+        length = struct.unpack(">Q", rfile.read(8))[0]
+    if length > 65536:
+        # T-31: oversized WS frames are rejected by closing; never buffer them.
+        return None, None
+    mask = rfile.read(4) if masked else b""
+    payload = bytearray()
+    while len(payload) < length:
+        chunk = rfile.read(min(65536, length - len(payload)))
+        if not chunk:
+            break
+        payload += chunk
+    if masked and mask:
+        for i in range(len(payload)):
+            payload[i] ^= mask[i % 4]
+    return (opcode, bytes(payload), bool(fin))
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        log(fmt % args)
+
+    def _json(self, status, payload):
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path == "/control":
+            self.serve_ws()
+        elif self.path == "/health":
+            self._json(200, {
+                "ok": True, "service": "castpanel-receiverd",
+                "name": STATE.name, "paired": STATE.paired,
+                "state": "casting" if STATE.casting else "idle",
+                "rtspPort": STATE.rtp_port, "audioFrames": STATE.audio_frames,
+                "videoFrames": STATE.video_frames, "videoActive": STATE.video_active,
+                "linkActive": STATE.link_active, "linkTitle": STATE.link_title,
+                "media": STATE.session_media, "screen": STATE.screen,
+                "mpvPid": STATE.mpv_pid, "rtp": STATE.rtp_stats,
+            })
+        elif self.path == "/":
+            body = ("<h1>%s</h1><p>CastPanel receiverd running.</p>" % STATE.name).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            self._json(404, {"error": "not_found"})
+
+    def do_POST(self):
+        if self.path != "/pair":
+            self._json(404, {"error": "not_found"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            data = json.loads(self.rfile.read(length) or b"{}")
+            code = str(data.get("code", "")).strip()
+        except (ValueError, TypeError):
+            self._json(400, {"error": "bad_request"})
+            return
+        status, payload = STATE.check_code(code)
+        self._json(status, payload)
+
+    def serve_ws(self):
+        self.close_connection = True
+        key = self.headers.get("Sec-WebSocket-Key")
+        if not key:
+            self._json(400, {"error": "bad_upgrade"})
+            return
+        accept = base64.b64encode(
+            hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
+        ).decode()
+        self.send_response(101, "Switching Protocols")
+        self.send_header("Upgrade", "websocket")
+        self.send_header("Connection", "Upgrade")
+        self.send_header("Sec-WebSocket-Accept", accept)
+        self.end_headers()
+        self.wfile.flush()
+        log("ws client connected from", self.client_address)
+
+        rfile = self.rfile
+        # First frame must be hello with the token (10 s to authenticate);
+        # after that the message loop runs until the client goes away.
+        authed = False
+        deadline = time.time() + 10
+        fragment_buffer = b""
+        while True:
+            if not authed and time.time() > deadline:
+                return
+            frame = read_ws_frame(rfile)
+            if frame is None or frame[0] is None:
+                return
+            opcode, payload, fin = frame
+            if opcode == 8:
+                return
+            if opcode == 9:
+                self.wfile.write(ws_frame(payload, opcode=10))
+                self.wfile.flush()
+                continue
+            if opcode in (1, 2, 0):
+                fragment_buffer += payload
+                if not fin:
+                    continue
+                text = fragment_buffer.decode("utf-8", "replace")
+                fragment_buffer = b""
+            else:
+                continue
+            try:
+                msg = json.loads(text)
+            except ValueError:
+                continue
+            if not authed:
+                if msg.get("type") == "hello" and STATE.check_token(str(msg.get("token", ""))):
+                    authed = True
+                    STATE.ws_sender = self._send_json
+                    self._send_json({"type": "welcome", "name": STATE.name,
+                                     "state": "casting" if STATE.casting else "idle"})
+                    log("ws authenticated")
+                else:
+                    self.wfile.write(ws_frame(struct.pack(">H", 4401) + b"unauthorized", opcode=8))
+                    self.wfile.flush()
+                    return
+                continue
+            mtype = msg.get("type")
+            if mtype == "ping":
+                self._send_json({"type": "pong"})
+            elif mtype == "status":
+                self._send_json({"type": "status",
+                                 "state": "casting" if STATE.casting else "idle",
+                                 "name": STATE.name})
+            elif mtype == "stop":
+                end_cast_session("ws stop")
+                self._send_json({"type": "stopped", "state": "idle"})
+                log("ws stop -> idle card")
+            elif mtype == "session.start":
+                # Lane AF-2 (PLAN SS6.5): phone resolved the link; Pi only
+                # plays the handed-off direct stream URL(s). Ack only after
+                # mpv is verified alive (WH015 SS3 honesty).
+                media = msg.get("media") or {}
+                url = str(media.get("url", "")).strip()
+                audio_url = str(media.get("audioUrl", "")).strip() or None
+                title = str(msg.get("title", "")).strip()
+                if not (url.startswith("http://") or url.startswith("https://")):
+                    self._send_json({"type": "session.state", "state": "error",
+                                     "error": "bad_url"})
+                else:
+                    if STATE.casting:
+                        end_cast_session("link takeover")
+                    # WH024: rung/resume fields (older phones omit them).
+                    try:
+                        resume_pos = float(media.get("resumePos") or 0)
+                    except (TypeError, ValueError):
+                        resume_pos = 0.0
+                    try:
+                        bitrate_bps = int(media.get("bitrateKbps") or 0) * 1000
+                    except (TypeError, ValueError):
+                        bitrate_bps = 0
+                    ok, err = start_link_player(url, audio_url, title,
+                                                str(media.get("vcodec", "")),
+                                                media.get("skipSegments"),
+                                                rung=str(media.get("rung", "")),
+                                                bitrate_bps=bitrate_bps,
+                                                start_pos=resume_pos,
+                                                reresolve=bool(media.get("reresolve")))
+                    if ok:
+                        self._send_json({"type": "session.state", "state": "playing",
+                                         "title": STATE.link_title})
+                        log("link session playing: %s" % STATE.link_title)
+                        _stats_cmd(True)
+                    else:
+                        self._send_json({"type": "session.state", "state": "error",
+                                         "error": err})
+                        log("link session failed: %s" % err)
+            elif mtype == "session.stop":
+                stop_link_player()
+                self._send_json({"type": "session.state", "state": "idle"})
+                log("link session stopped")
+            elif mtype == "session.command":
+                action = str(msg.get("action", ""))
+                if action == "stop":
+                    stop_link_player()
+                    self._send_json({"type": "session.state", "state": "idle"})
+                elif action == "seek":
+                    try:
+                        _mpv_cmd("seek", float(msg.get("position") or 0), "absolute")
+                    except (TypeError, ValueError):
+                        pass
+                elif action == "volume":
+                    try:
+                        _mpv_cmd("add", "volume", float(msg.get("delta") or 5))
+                    except (TypeError, ValueError):
+                        pass
+                elif action in ("pause", "play", "resume"):
+                    mpv_ipc(MPV_IPC_PATH,
+                            ["set_property", "pause", action == "pause"])
+                    self._send_json({"type": "session.state",
+                                     "state": "paused" if action == "pause" else "playing",
+                                     "title": STATE.link_title})
+                else:
+                    self._send_json({"type": "error", "error": "unknown_command"})
+            elif mtype == "cast_state":
+                if msg.get("state") == "casting":
+                    # WH015 §3: the phone's local flag is NOT proof. Only an
+                    # RTSP PLAY may flip STATE.casting; here we just record
+                    # the advertised bitrate for the OSD shown after PLAY.
+                    STATE.cast_meta["bitrate"] = int(msg.get("bitrate") or 0)
+                    log("phone cast_state=casting noted (bitrate only, lane=%s; awaiting RTSP PLAY)" % msg.get("lane"))
+                else:
+                    end_cast_session("phone cast_state idle")
+            elif mtype == "metadata":
+                prev_key = (STATE.cast_meta.get("title"), STATE.cast_meta.get("artist"),
+                            STATE.cast_meta.get("album"))
+                STATE.cast_meta = {
+                    "title": msg.get("title", ""), "artist": msg.get("artist", ""),
+                    "album": msg.get("album", ""), "app": msg.get("app", ""),
+                    "playing": bool(msg.get("playing")),
+                    "positionMs": int(msg.get("positionMs") or 0),
+                    "durationMs": int(msg.get("durationMs") or 0),
+                    "bitrate": int(msg.get("bitrate") or STATE.cast_meta.get("bitrate", 0)),
+                }
+                STATE.meta_wall = time.time()
+                art_b64 = msg.get("artworkB64") or ""
+                art_changed = False
+                if art_b64 and len(art_b64) < 400000:
+                    try:
+                        raw = base64.b64decode(art_b64)
+                        if raw[:2] == b"\xff\xd8":
+                            tmp = os.path.join(SCREENS_DIR, ".art.jpg.tmp")
+                            with open(tmp, "wb") as fh:
+                                fh.write(raw)
+                            STATE.art_path = os.path.join(SCREENS_DIR, "art.jpg")
+                            os.replace(tmp, STATE.art_path)
+                            new_hash = hashlib.md5(raw).hexdigest()
+                            art_changed = (new_hash != getattr(
+                                STATE, "art_hash", None))
+                            STATE.art_hash = new_hash
+                    except Exception as exc:
+                        log("artwork decode failed:", exc)
+                # Push when the WANTED card differs from the last
+                # pushed one — not only on title change: the
+                # session-start metadata often arrives before the
+                # card pipeline exists (initial card renders
+                # 'Unknown title'), and the re-sent metadata after
+                # it must still trigger a push (regression fixed:
+                # the art-hash check alone suppressed it forever).
+                want_key = (STATE.cast_meta["title"],
+                            STATE.cast_meta["artist"],
+                            STATE.cast_meta["album"],
+                            getattr(STATE, "art_hash", None))
+                if (STATE.screen == "audio"
+                        and want_key != getattr(STATE, "card_pushed_key", None)):
+                    STATE.card_gen += 1
+                    STATE.card_want_key = want_key
+                    STATE.card_event.set()
+                log("metadata: %r / %r (%s, playing=%s)" % (
+                    STATE.cast_meta["title"], STATE.cast_meta["artist"],
+                    STATE.cast_meta["app"], STATE.cast_meta["playing"]))
+                if STATE.casting and STATE.screen == "audio":
+                    show_osd_text("%s - %s" % (STATE.cast_meta.get("title") or "CastPanel",
+                                               STATE.cast_meta.get("artist") or ""), 5000)
+                elif STATE.casting and STATE.screen == "playing":
+                    show_osd_text("Casting from %s"
+                                  % (STATE.cast_meta.get("app") or "phone"), 5000)
+            elif mtype == "unpair":
+                STATE.unpair()
+                end_cast_session("unpair")
+                self._send_json({"type": "unpaired"})
+            else:
+                self._send_json({"type": "error", "error": "unknown_type"})
+
+    def _send_json(self, payload):
+        self.wfile.write(ws_frame(json.dumps(payload).encode("utf-8"), opcode=1))
+        self.wfile.flush()
+
+
+def _stats_loop():
+    """WH022 step 4: Luch-style once-per-second counters in the
+    journal (cumulative values also live in /health rtp). Silent
+    while idle so the journal stays usable."""
+    while True:
+        time.sleep(1.0)
+        try:
+            if STATE is None or not STATE.casting:
+                continue
+            s = STATE.rtp_stats
+            log("[stats] vPkt=%d vLost=%d aLost=%d vDrop=%d vIdr=%d pushMs=%d screen=%s pid=%d"
+                % (s.get("vPackets", 0), s.get("vLost", 0), s.get("aLost", 0),
+                   s.get("vDroppedAu", 0), s.get("vIdr", 0), s.get("pushMs", 0),
+                   STATE.screen, STATE.mpv_pid))
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------- main
+
+def main():
+    global STATE
+    settings = load_json(SETTINGS_PATH, {})
+    STATE = ReceiverState(settings)
+    STATE.card_gen = 0
+    STATE.card_event = threading.Event()
+
+    def _bootstrap_card():
+        # Pre-encoded generic card AU for the writer bootstrap
+        # burst (audio-session instant start); encodes once at
+        # boot on a side thread (~3 s, throttled Pi).
+        try:
+            # Neutral idle card, NOT the last song's card (field:
+            # every cast start flashed a stale song card).
+            from PIL import Image
+            import io
+            im = Image.open(IDLE_PNG_PATH).convert("RGB")
+            if im.size != (1920, 1080):
+                im = im.resize((1920, 1080))
+            buf = io.BytesIO()
+            im.save(buf, "JPEG", quality=88)
+            STATE.bootstrap_au = _card_h264_segment(
+                buf.getvalue(), 10, 21)
+        except Exception:
+            STATE.bootstrap_au = None
+    threading.Thread(target=_bootstrap_card, daemon=True).start()
+
+    def _card_worker():
+        # Latest-generation card builder: renders+encodes ONLY
+        # the newest metadata; a generation superseded during
+        # encode is dropped, never queued (skip storms jump
+        # straight to the current track's card).
+        while True:
+            STATE.card_event.wait()
+            STATE.card_event.clear()
+            # Debounce: phone sends title then artwork ~1 s apart;
+            # rendering the first would be wasted work.
+            time.sleep(0.8)
+            gen = STATE.card_gen
+            want_key = getattr(STATE, "card_want_key", None)
+            if STATE.screen != "audio":
+                continue
+            try:
+                card_path = (render_nowplaying_card()
+                             or NOWPLAYING_PNG_PATH)
+                if STATE.card_gen != gen:
+                    continue  # superseded mid-render: skip encode
+                jpg = _card_jpeg_bytes(card_path)
+                seg = (_card_h264_segment(jpg, 1, 8) if jpg else None)
+            except Exception as exc:
+                log("card worker build failed:", exc)
+                continue
+            if STATE.card_gen != gen:
+                continue
+            if seg:
+                _queue_live("img", seg, 0)
+                STATE.card_pushed_key = want_key
+                log("nowplaying card frame pushed "
+                    "(audio uninterrupted)")
+            else:
+                log("nowplaying card encode failed; "
+                    "keeping previous card")
+    threading.Thread(target=_card_worker, daemon=True).start()
+
+    ensure_runtime_dirs()
+    ensure_screens()  # boot-only ffmpeg generation (WH021 Task 3)
+
+    mdns = MdnsResponder(STATE)
+    mdns.start()
+
+    server = ThreadingHTTPServer(("0.0.0.0", STATE.port), Handler)
+    server.daemon_threads = True
+    log("HTTP/WS control on 0.0.0.0:%d (name=%r)" % (STATE.port, STATE.name))
+
+    def _shutdown(signum, frame):
+        # mpv is NOT killed here: the castpanel-mpv systemd unit owns
+        # it and keeps/reruns it independently (WH021 T06).
+        log("signal %d, shutting down" % signum)
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
+
+    install_lua_script()
+    threading.Thread(target=code_rotation_loop, daemon=True, name="code-rotation").start()
+    threading.Thread(target=remote_keys_loop, daemon=True, name="remote-keys").start()
+    threading.Thread(target=mpv_health_loop, daemon=True, name="mpv-health").start()
+    threading.Thread(target=_stats_loop, daemon=True, name="stats-1s").start()
+    RtspServer(STATE).start()
+
+    try:
+        server.serve_forever(poll_interval=0.5)
+    finally:
+        server.server_close()
+    log("receiverd exiting")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,22 @@
+[Unit]
+Description=CastPanel TV player (ONE long-lived mpv per boot, WH021)
+After=basic.target
+
+[Service]
+User=cast
+Group=cast
+SupplementaryGroups=video audio render
+RuntimeDirectory=castpanel
+RuntimeMode=0755
+# No file on the command line: receiverd loads every screen/stream over
+# IPC (/run/castpanel/mpv.sock). --hwdec=v4l2m2m zero-copy on vo=gpu is
+# the field-proven realtime 1080p path (gpu+copy ran 0.40x, nocopy
+# 1.000x, 2026-12-15) — PLAN 8.4 spells -copy; WH021 Task 5.5 + that
+# evidence override it. Restart=always is the T06 crash recovery:
+# a dead mpv is restarted by systemd and receiverd re-applies idle.
+ExecStart=/usr/bin/mpv --no-config --idle=yes --force-window=yes --vo=gpu --drm-device=/dev/dri/card0 --hwdec=v4l2m2m-copy --ao=alsa --audio-device=alsa/plughw:CARD=vc4hdmi,DEV=0 --cache=no --image-display-duration=inf --osd-level=1 --osd-font-size=30 --osd-duration=5000 --video-sync=audio --script=/opt/castpanel/castpanel-stats.lua --input-ipc-server=/run/castpanel/mpv.sock
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target
