@@ -392,6 +392,117 @@ fun SettingsScreen(
         }
 
         Spacer(Modifier.height(24.dp))
+        // Pi stats: whole-board snapshot (receiverd /health piStats),
+        // refreshed by the same 10 s poll as the ambient section above.
+        SectionTitle("Raspberry Pi")
+        val piStats by state.piStats.collectAsState()
+        fun fmtBytes(b: Long): String = when {
+            b >= 1_073_741_824 -> "%.1f GB".format(b / 1_073_741_824.0)
+            b >= 1_048_576 -> "%.1f MB".format(b / 1_048_576.0)
+            b >= 1024 -> "%.0f KB".format(b / 1024.0)
+            else -> "$b B"
+        }
+        fun fmtUptime(sec: Long): String {
+            val d = sec / 86400
+            val h = (sec % 86400) / 3600
+            val m = (sec % 3600) / 60
+            return if (d > 0) "${d}d ${h}h ${m}m"
+            else if (h > 0) "${h}h ${m}m" else "${m}m"
+        }
+        fun netVal(bps: Long?, total: Long?): String =
+            listOfNotNull(
+                bps?.let { "${fmtBytes(it)}/s" },
+                total?.let { "${fmtBytes(it)} total" },
+            ).joinToString(" \u00b7 ").ifEmpty { "\u2014" }
+        GlassCard(modifier = Modifier.fillMaxWidth()) {
+            val s = piStats
+            if (s == null) {
+                Text(
+                    text = "Loading from the Pi\u2026",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else {
+                val memTotal = s.memTotalKb
+                val memAvail = s.memAvailableKb
+                val swapTotal = s.swapTotalKb
+                val diskTotal = s.diskTotalBytes
+                val diskUsed = s.diskUsedBytes
+                s.model?.let {
+                    StatRow(label = "Model", value = it)
+                    Spacer(Modifier.height(8.dp))
+                }
+                StatRow(
+                    label = "CPU usage",
+                    value = s.cpuPercent?.let { "%.1f %%".format(it) } ?: "\u2014",
+                )
+                Spacer(Modifier.height(8.dp))
+                StatRow(
+                    label = "CPU temperature",
+                    value = s.cpuTempC?.let { "%.1f \u00b0C".format(it) } ?: "\u2014",
+                )
+                Spacer(Modifier.height(8.dp))
+                StatRow(
+                    label = "Load (1 min)",
+                    value = s.load1?.let {
+                        "%.2f".format(it) + (s.cores?.let { c -> " / $c cores" } ?: "")
+                    } ?: "\u2014",
+                )
+                Spacer(Modifier.height(8.dp))
+                StatRow(
+                    label = "Memory",
+                    value = if (memTotal != null && memAvail != null) {
+                        "${fmtBytes((memTotal - memAvail) * 1024)} / " +
+                            "${fmtBytes(memTotal * 1024)} (" +
+                            (s.memUsedPercent?.let { "%.0f".format(it) } ?: "?") + "%)"
+                    } else "\u2014",
+                )
+                Spacer(Modifier.height(8.dp))
+                StatRow(
+                    label = "Swap",
+                    value = when {
+                        swapTotal == null -> "\u2014"
+                        swapTotal == 0L -> "None"
+                        else -> "${fmtBytes((swapTotal - (s.swapFreeKb ?: 0)) * 1024)} / " +
+                            fmtBytes(swapTotal * 1024)
+                    },
+                )
+                Spacer(Modifier.height(8.dp))
+                StatRow(
+                    label = "Storage",
+                    value = if (diskTotal != null && diskUsed != null) {
+                        "${fmtBytes(diskUsed)} / ${fmtBytes(diskTotal)} (" +
+                            (s.diskUsedPercent?.let { "%.0f".format(it) } ?: "?") + "%)"
+                    } else "\u2014",
+                )
+                Spacer(Modifier.height(8.dp))
+                StatRow(
+                    label = "Network down \u2193",
+                    value = netVal(s.netRxBps, s.netRxBytes),
+                )
+                Spacer(Modifier.height(8.dp))
+                StatRow(
+                    label = "Network up \u2191",
+                    value = netVal(s.netTxBps, s.netTxBytes),
+                )
+                Spacer(Modifier.height(8.dp))
+                StatRow(
+                    label = "Uptime",
+                    value = s.uptimeSec?.let { fmtUptime(it) } ?: "\u2014",
+                )
+                Spacer(Modifier.height(8.dp))
+                StatRow(
+                    label = "Power supply",
+                    value = when (val t = s.throttled) {
+                        null -> "\u2014"
+                        0 -> "OK"
+                        else -> "Throttled (0x%X)".format(t)
+                    },
+                )
+            }
+        }
+
+        Spacer(Modifier.height(24.dp))
         // WH018 B1/B2: per-app whitelist — only these apps' audio is
         // captured to the TV; everything else stays on the phone.
         SectionTitle("Cast these apps only")

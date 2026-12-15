@@ -18,6 +18,7 @@ import app.castpanel.control.AppLog
 import app.castpanel.control.PhoneApiServer
 import app.castpanel.net.AmbientClient
 import app.castpanel.net.AmbientStatus
+import app.castpanel.net.PiStats
 import app.castpanel.net.ControlClient
 import app.castpanel.net.ControlStatus
 import app.castpanel.net.DiscoveredReceiver
@@ -158,6 +159,8 @@ class CastPanelState(context: Context) {
     val ambientStatus: StateFlow<AmbientStatus?> = _ambientStatus.asStateFlow()
     private val _piTempC = MutableStateFlow<Double?>(null)
     val piTempC: StateFlow<Double?> = _piTempC.asStateFlow()
+    private val _piStats = MutableStateFlow<PiStats?>(null)
+    val piStats: StateFlow<PiStats?> = _piStats.asStateFlow()
     private val _ambientError = MutableStateFlow<String?>(null)
     val ambientError: StateFlow<String?> = _ambientError.asStateFlow()
 
@@ -170,6 +173,7 @@ class CastPanelState(context: Context) {
         scope.launch(Dispatchers.IO) {
             ambientClient.fetchStatus(host, port)?.let { _ambientStatus.value = it }
             ambientClient.fetchPiTemp(host, port)?.let { _piTempC.value = it }
+            ambientClient.fetchPiStats(host, port)?.let { _piStats.value = it }
         }
     }
 

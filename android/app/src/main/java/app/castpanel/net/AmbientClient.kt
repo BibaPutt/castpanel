@@ -36,6 +36,29 @@ data class AmbientStatus(
     val progressTotal: Int,
 )
 
+/** Whole-Pi snapshot from GET /health "piStats" (receiverd _pi_stats). */
+data class PiStats(
+    val cpuPercent: Double?,
+    val cpuTempC: Double?,
+    val load1: Double?,
+    val cores: Int?,
+    val memTotalKb: Long?,
+    val memAvailableKb: Long?,
+    val memUsedPercent: Double?,
+    val swapTotalKb: Long?,
+    val swapFreeKb: Long?,
+    val diskTotalBytes: Long?,
+    val diskUsedBytes: Long?,
+    val diskUsedPercent: Double?,
+    val netRxBytes: Long?,
+    val netTxBytes: Long?,
+    val netRxBps: Long?,
+    val netTxBps: Long?,
+    val uptimeSec: Long?,
+    val throttled: Int?,
+    val model: String?,
+)
+
 /**
  * WH026 ambient idle API on receiverd: GET /ambient, POST /ambient
  * {action: set_links|set_active|set_enabled|refresh} -> status JSON, plus
@@ -69,6 +92,45 @@ class AmbientClient(
                 else response.body?.string()?.let { parseStatus(JSONObject(it)) }
             }
         }.onFailure { Log.w(TAG, "ambient post to $host:$port failed", it) }.getOrNull()
+
+    fun fetchPiStats(host: String, port: Int): PiStats? =
+        runCatching {
+            val request = Request.Builder()
+                .url("http://$host:$port/health").get().build()
+            http.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) null
+                else response.body?.string()?.let { text ->
+                    val s = JSONObject(text).optJSONObject("piStats")
+                        ?: return@let null
+                    fun JSONObject.num(key: String): Double? =
+                        if (isNull(key)) null else optDouble(key)
+                            .takeIf { !it.isNaN() }
+                    fun JSONObject.lng(key: String): Long? =
+                        num(key)?.toLong()
+                    PiStats(
+                        cpuPercent = s.num("cpuPercent"),
+                        cpuTempC = s.num("cpuTempC"),
+                        load1 = s.num("load1"),
+                        cores = s.num("cores")?.toInt(),
+                        memTotalKb = s.lng("memTotalKb"),
+                        memAvailableKb = s.lng("memAvailableKb"),
+                        memUsedPercent = s.num("memUsedPercent"),
+                        swapTotalKb = s.lng("swapTotalKb"),
+                        swapFreeKb = s.lng("swapFreeKb"),
+                        diskTotalBytes = s.lng("diskTotalBytes"),
+                        diskUsedBytes = s.lng("diskUsedBytes"),
+                        diskUsedPercent = s.num("diskUsedPercent"),
+                        netRxBytes = s.lng("netRxBytes"),
+                        netTxBytes = s.lng("netTxBytes"),
+                        netRxBps = s.lng("netRxBps"),
+                        netTxBps = s.lng("netTxBps"),
+                        uptimeSec = s.lng("uptimeSec"),
+                        throttled = s.num("throttled")?.toInt(),
+                        model = s.optStrOrNull("model"),
+                    )
+                }
+            }
+        }.onFailure { Log.w(TAG, "pi stats from $host:$port failed", it) }.getOrNull()
 
     fun fetchPiTemp(host: String, port: Int): Double? =
         runCatching {

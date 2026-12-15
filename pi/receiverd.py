@@ -167,6 +167,10 @@ class ReceiverState:
         self.ambient_progress = {"done": 0, "total": 0}
         self.pi_temp_c = None
         self.pi_temp_at = 0.0
+        self.pi_stats_cache = None    # (wall_time, dict) 1 s cache
+        self.pi_cpu_last = None       # (total_jiffies, idle_jiffies)
+        self.pi_net_last = None       # (wall_time, rx_bytes, tx_bytes)
+        self.pi_model = False         # False=unread, else str|None
         self.meta_wall = 0.0          # time.time() of the last metadata msg
         self.audio_delay_ms = 350     # audio presentation delay vs video (A/V sync):
                                       # video reaches the screen a full encode +
@@ -1155,6 +1159,110 @@ def _pi_temp_c():
     except Exception:
         STATE.pi_temp_c = None
     return STATE.pi_temp_c
+
+
+def _pi_stats():
+    """Whole-Pi snapshot for the app's Pi stats section: CPU %, load,
+    memory/swap, root-disk storage, network totals + rates (non-lo),
+    uptime, SoC temp, PSU throttling, model. procfs reads, 1 s cache;
+    each field degrades to None individually when unavailable."""
+    now = time.time()
+    if STATE.pi_stats_cache and now - STATE.pi_stats_cache[0] < 1.0:
+        return STATE.pi_stats_cache[1]
+    out = {"cpuPercent": None, "cpuTempC": _pi_temp_c(),
+           "load1": None, "load5": None, "load15": None,
+           "cores": os.cpu_count(),
+           "memTotalKb": None, "memAvailableKb": None,
+           "memUsedPercent": None, "swapTotalKb": None, "swapFreeKb": None,
+           "diskTotalBytes": None, "diskUsedBytes": None,
+           "diskFreeBytes": None, "diskUsedPercent": None,
+           "netRxBytes": None, "netTxBytes": None,
+           "netRxBps": None, "netTxBps": None,
+           "uptimeSec": None, "throttled": None, "model": None}
+    try:  # CPU % from /proc/stat jiffy deltas since the previous call
+        with open("/proc/stat") as fh:
+            parts = fh.readline().split()[1:]
+        vals = [int(x) for x in parts[:8]]
+        total = sum(vals)
+        idle = vals[3] + vals[4]
+        if STATE.pi_cpu_last:
+            dt = total - STATE.pi_cpu_last[0]
+            di = idle - STATE.pi_cpu_last[1]
+            if dt > 0:
+                out["cpuPercent"] = round(100.0 * (1.0 - di / dt), 1)
+        STATE.pi_cpu_last = (total, idle)
+    except Exception:
+        pass
+    try:
+        with open("/proc/loadavg") as fh:
+            p = fh.read().split()
+        out["load1"], out["load5"], out["load15"] = (
+            float(p[0]), float(p[1]), float(p[2]))
+    except Exception:
+        pass
+    try:
+        mem = {}
+        with open("/proc/meminfo") as fh:
+            for line in fh:
+                k, _, rest = line.partition(":")
+                mem[k.strip()] = int(rest.split()[0])
+        out["memTotalKb"] = mem.get("MemTotal")
+        out["memAvailableKb"] = mem.get("MemAvailable")
+        if out["memTotalKb"] and out["memAvailableKb"] is not None:
+            used = out["memTotalKb"] - out["memAvailableKb"]
+            out["memUsedPercent"] = round(
+                100.0 * used / out["memTotalKb"], 1)
+        out["swapTotalKb"] = mem.get("SwapTotal")
+        out["swapFreeKb"] = mem.get("SwapFree")
+    except Exception:
+        pass
+    try:
+        du = shutil.disk_usage("/")
+        out["diskTotalBytes"], out["diskUsedBytes"] = du.total, du.used
+        out["diskFreeBytes"] = du.free
+        if du.total:
+            out["diskUsedPercent"] = round(100.0 * du.used / du.total, 1)
+    except Exception:
+        pass
+    try:
+        rx = tx = 0
+        with open("/proc/net/dev") as fh:
+            for line in fh:
+                name, _, rest = line.partition(":")
+                if name.strip() in ("lo", ""):
+                    continue
+                f = rest.split()
+                rx += int(f[0])
+                tx += int(f[8])
+        out["netRxBytes"], out["netTxBytes"] = rx, tx
+        if STATE.pi_net_last:
+            pn, prx, ptx = STATE.pi_net_last
+            dt = now - pn
+            if dt >= 0.5:
+                out["netRxBps"] = round(max(0, rx - prx) / dt)
+                out["netTxBps"] = round(max(0, tx - ptx) / dt)
+        STATE.pi_net_last = (now, rx, tx)
+    except Exception:
+        pass
+    try:
+        with open("/proc/uptime") as fh:
+            out["uptimeSec"] = round(float(fh.read().split()[0]))
+    except Exception:
+        pass
+    try:
+        out["throttled"] = _watch_throttled_value()
+    except Exception:
+        pass
+    try:
+        if STATE.pi_model is False:
+            with open("/proc/device-tree/model", "rb") as fh:
+                STATE.pi_model = (fh.read().decode("utf-8", "replace")
+                                  .strip("\x00").strip() or None)
+        out["model"] = STATE.pi_model
+    except Exception:
+        pass
+    STATE.pi_stats_cache = (now, out)
+    return out
 
 
 def _ambient_status():
@@ -3899,6 +4007,7 @@ class Handler(BaseHTTPRequestHandler):
                 "ambientEnabled": STATE.ambient_enabled,
                 "ambientPhotos": len(_ambient_photos()),
                 "piTempC": _pi_temp_c(),
+                "piStats": _pi_stats(),
             })
         elif self.path == "/ambient":
             self._json(200, _ambient_status())
