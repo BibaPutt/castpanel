@@ -382,7 +382,7 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Top,DejaVu Sans,26,&H009FB4D8,&H000000FF,&H00000000,&H64000000,-1,0,0,0,100,100,6,0,1,1,0,7,48,48,36,1
+Style: Top,DejaVu Sans,26,&H00D8B49F,&H000000FF,&H00000000,&H64000000,-1,0,0,0,100,100,6,0,1,1,0,7,48,48,36,1
 Style: Name,DejaVu Sans,52,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,-1,0,0,0,100,100,4,0,1,2,0,5,0,0,0,1
 Style: Big,DejaVu Sans,118,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,-1,0,0,0,100,100,2,0,1,2,0,5,0,0,0,1
 Style: Sub,DejaVu Sans,28,&H00AAAAAA,&H000000FF,&H00000000,&H64000000,0,0,0,0,100,100,0,0,1,1,0,5,0,0,0,1
@@ -392,7 +392,7 @@ Style: Hint,DejaVu Sans,22,&H00777777,&H000000FF,&H00000000,&H64000000,0,0,0,0,1
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 Dialogue: 0,0:00:00.00,9:59:59.00,Top,,0,0,0,,{\\pos(48,36)}CASTPANEL
 Dialogue: 0,0:00:00.00,9:59:59.00,Name,,0,0,0,,{\\pos(640,196)}%s
-Dialogue: 0,0:00:00.00,9:59:59.00,Big,,0,0,0,,{\\p1\\1c&H2E9BE6&\\pos(490,252)}m 0 0 l 300 0 l 300 5 l 0 5{\\p0}
+Dialogue: 0,0:00:00.00,9:59:59.00,Big,,0,0,0,,{\\p1\\1c&HE69B2E&\\pos(490,252)}m 0 0 l 300 0 l 300 5 l 0 5{\\p0}
 Dialogue: 0,0:00:00.00,9:59:59.00,Big,,0,0,0,,{\\pos(640,330)}%s
 Dialogue: 0,0:00:00.00,9:59:59.00,Sub,,0,0,0,,{\\pos(640,440)}%s
 Dialogue: 0,0:00:00.00,9:59:59.00,Hint,,0,0,0,,{\\pos(640,664)}%s
@@ -1187,7 +1187,7 @@ def render_ambient_ass(path, state, meta=None, index=None, total=None,
         digits = " ".join(list(str(state.pair_code)))
         events.append(
             "Dialogue: 0,0:00:00.00,9:59:59.00,Code,,0,0,0,,"
-            "{\\fs17\\1c&H9FB4D8&}PAIRING CODE\\N"
+            "{\\fs17\\1c&HD8B49F&}PAIRING CODE\\N"
             "{\\fs40\\1c&HFFFFFF&}%s" % esc(digits))
     if meta:
         date = ""
@@ -1582,11 +1582,11 @@ def render_nowplaying_ass():
     if dur:
         ev.append("{\\1c&H8A93A6&\\fs=30\\pos(1760,905)\\an9}%s" % _np_ms_text(dur))
     if not (STATE.cast_meta or {}).get("playing"):
-        ev.append("{\\1c&HFFC266&\\fs=34\\pos(1760,150)\\an9}PAUSED")
+        ev.append("{\\1c&H66C2FF&\\fs=34\\pos(1760,150)\\an9}PAUSED")
     _meta = STATE.cast_meta or {}
     _app = (_meta.get("app") or "").replace("{", "").replace("}", "")
     if _app:
-        ev.append("{\\1c&H9FB4D8&\\fs=26\\pos(1840,80)\\an9}CASTING FROM %s"
+        ev.append("{\\1c&HD8B49F&\\fs=26\\pos(1840,80)\\an9}CASTING FROM %s"
                   % _app.upper())
     _album = (_meta.get("album") or "").replace("{", "").replace("}", "")
     if _album and _album != (_meta.get("title") or ""):
