@@ -1284,7 +1284,7 @@ def render_ambient_ass(path, state, meta=None, index=None, total=None,
     digits = " ".join(list(str(state.pair_code)))
     events.append(
         "Dialogue: 0,0:00:00.00,9:59:59.00,Code,,0,0,0,,"
-        "{\\pos(1248,24)\\an9\\fs13\\1c&HD8B49F&}%s \\u00b7 PAIRING CODE\\N"
+        "{\\pos(1248,24)\\an9\\fs13\\1c&HD8B49F&}%s · PAIRING CODE\\N"
         "{\\fs26\\1c&HFFFFFF&}%s" % (esc(primary_ip()), esc(digits)))
     if meta:
         date = ""
