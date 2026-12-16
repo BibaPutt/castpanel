@@ -1284,9 +1284,8 @@ def render_ambient_ass(path, state, meta=None, index=None, total=None,
     digits = " ".join(list(str(state.pair_code)))
     events.append(
         "Dialogue: 0,0:00:00.00,9:59:59.00,Code,,0,0,0,,"
-        "{\\pos(1244,28)\\an9\\fs18\\1c&HBBBBBB&}%s\\N"
-        "{\\fs15\\1c&HD8B49F&}PAIRING CODE\\N"
-        "{\\fs38\\1c&HFFFFFF&}%s" % (esc(primary_ip()), esc(digits)))
+        "{\\pos(1248,24)\\an9\\fs13\\1c&HD8B49F&}%s \\u00b7 PAIRING CODE\\N"
+        "{\\fs26\\1c&HFFFFFF&}%s" % (esc(primary_ip()), esc(digits)))
     if meta:
         date = ""
         if meta.get("date_ms"):
@@ -1317,7 +1316,7 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Code,DejaVu Sans,30,&H00FFFFFF,&H000000FF,&H00000000,&H990B0E14,-1,0,0,0,100,100,0,0,3,2,0,9,36,36,28,1
+Style: Code,DejaVu Sans,26,&H00FFFFFF,&H000000FF,&HAA000000,&H64000000,-1,0,0,0,100,100,0,0,1,2,2,9,36,36,20,1
 Style: Info,DejaVu Sans,30,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,-1,0,0,0,100,100,0,0,1,2,0,1,36,36,30,1
 Style: Temp,DejaVu Sans,20,&H00AAAAAA,&H000000FF,&H00000000,&H64000000,0,0,0,0,100,100,0,0,1,1,0,3,36,36,34,1
 
