@@ -915,12 +915,14 @@ import cv2
 
 
 def _score(gray, cascade):
-    faces = cascade.detectMultiScale(gray, scaleFactor=1.1,
-                                     minNeighbors=4, minSize=(40, 40))
-    if len(faces) == 0:
-        return 0.0
-    area = float(gray.shape[0] * gray.shape[1]) or 1.0
-    return max(float(w) * float(h) for _x, _y, w, h in faces) / area
+    h, w = gray.shape[:2]
+    area = float(h * w) or 1.0
+    maxw = int(min(h, w) * 0.45)
+    faces = cascade.detectMultiScale(gray, scaleFactor=1.05,
+                                     minNeighbors=5, minSize=(30, 30),
+                                     maxSize=(maxw, maxw))
+    return sum(float(fw) * float(fh)
+               for _x, _y, fw, fh in faces) / area
 
 
 def _cascade():
@@ -940,7 +942,7 @@ def main():
         print(0)
         return
     h, w = img.shape[:2]
-    scale = min(1.0, 640.0 / max(h, w))
+    scale = min(1.0, 960.0 / max(h, w))
     if scale < 1.0:
         img = cv2.resize(img, (int(w * scale), int(h * scale)))
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
@@ -952,9 +954,9 @@ def main():
     s_cw = _score(cv2.rotate(gray, cv2.ROTATE_90_CLOCKWISE), cascade)
     s_ccw = _score(cv2.rotate(gray, cv2.ROTATE_90_COUNTERCLOCKWISE),
                    cascade)
-    if s_cw >= 0.03 and s_cw > 2.0 * s0 and s_cw >= s_ccw:
+    if s_cw >= 0.015 and s_cw > 2.0 * s0 and s_cw >= s_ccw:
         print(1)
-    elif s_ccw >= 0.03 and s_ccw > 2.0 * s0:
+    elif s_ccw >= 0.015 and s_ccw > 2.0 * s0:
         print(2)
     else:
         print(0)
