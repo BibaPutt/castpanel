@@ -923,6 +923,17 @@ def _score(gray, cascade):
     return max(float(w) * float(h) for _x, _y, w, h in faces) / area
 
 
+def _cascade():
+    import os
+    for d in ("/usr/share/opencv4/haarcascades/",
+              "/usr/share/opencv/haarcascades/",
+              "/usr/local/share/opencv4/haarcascades/"):
+        p = d + "haarcascade_frontalface_default.xml"
+        if os.path.exists(p):
+            return cv2.CascadeClassifier(p)
+    return None
+
+
 def main():
     img = cv2.imread(sys.argv[1])
     if img is None:
@@ -933,9 +944,8 @@ def main():
     if scale < 1.0:
         img = cv2.resize(img, (int(w * scale), int(h * scale)))
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    cascade = cv2.CascadeClassifier(
-        cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
-    if cascade.empty():
+    cascade = _cascade()
+    if cascade is None or cascade.empty():
         print(0)
         return
     s0 = _score(gray, cascade)
@@ -991,6 +1001,11 @@ def _ambient_smart_detect(path):
         proc = subprocess.run(
             ["python3", _ambient_smartrot_path(), path],
             capture_output=True, text=True, timeout=60)
+        if proc.returncode != 0:
+            STATE._smartrot_available = False
+            log("ambient: smart-rotate helper crashed rc=%d"
+                % proc.returncode)
+            return None
         out = (proc.stdout or "").strip().splitlines()
         direction = int(out[-1]) if out else 0
         return direction if direction in (1, 2) else 0
