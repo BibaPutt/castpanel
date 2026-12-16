@@ -1340,8 +1340,10 @@ Style: Temp,DejaVu Sans,20,&H00AAAAAA,&H000000FF,&H00000000,&H64000000,0,0,0,0,1
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 %s""" % "\n".join(events)
-    with open(path, "w", encoding="utf-8") as fh:
+    _tmp = path + ".tmp"
+    with open(_tmp, "w", encoding="utf-8") as fh:
         fh.write(content)
+    os.replace(_tmp, path)
 
 
 def _ambient_props_off():
@@ -1352,6 +1354,7 @@ def _ambient_props_off():
     _mpv_cmd("set_property", "image-display-duration", "inf")
     _mpv_cmd("set_property", "osd-align-y", "top")
     _mpv_cmd("set_property", "osd-duration", 5000)
+    _mpv_cmd("set_property", "vf", "")
     _mpv_cmd("set_property", "osd-msg1", "")
 
 
@@ -1388,6 +1391,11 @@ def _ambient_try_playlist():
     _mpv_cmd("set_property", "cache-pause", "no")
     _mpv_cmd("set_property", "cache-pause-initial", "no")
     _pin_mirror_profile("16MiB", "16MiB")
+    # Smooth blend transition: fade out/in around each 8s boundary
+    # (no hard cut/flash). Removed again in _ambient_props_off.
+    _mpv_cmd("set_property", "vf", "")
+    _mpv_cmd("set_property", "vf",
+             "fade=t=in:st=0:d=0.8,fade=t=out:st=7.2:d=0.8")
     first = photos[0][0]
     # Field (2026-12-16): right after the set_property burst the IPC
     # socket intermittently backpressures (EAGAIN on send) and the
@@ -1462,7 +1470,7 @@ def _ambient_osd_loop():
     (The old osd-msg1 plain-text line is gone; ASS carries it.)"""
     last_key = None
     while True:
-        time.sleep(1.5)
+        time.sleep(0.5)
         try:
             if STATE.screen != "ambient":
                 last_key = None
