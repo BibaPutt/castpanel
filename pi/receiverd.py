@@ -954,9 +954,9 @@ def main():
     s_cw = _score(cv2.rotate(gray, cv2.ROTATE_90_CLOCKWISE), cascade)
     s_ccw = _score(cv2.rotate(gray, cv2.ROTATE_90_COUNTERCLOCKWISE),
                    cascade)
-    if s_cw >= 0.015 and s_cw > 2.0 * s0 and s_cw >= s_ccw:
+    if s_cw >= 0.02 and s_cw > 2.5 * s0 and s_cw >= 1.8 * s_ccw:
         print(1)
-    elif s_ccw >= 0.015 and s_ccw > 2.0 * s0:
+    elif s_ccw >= 0.02 and s_ccw > 2.5 * s0 and s_ccw >= 1.8 * s_cw:
         print(2)
     else:
         print(0)
