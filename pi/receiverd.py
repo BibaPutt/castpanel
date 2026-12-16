@@ -960,7 +960,7 @@ def _ambient_smartrot_path():
 
 
 def _ambient_smart_available():
-    """True when the python3.11+cv2 face-detection helper can run.
+    """True when the python3+cv2 face-detection helper can run.
     Probed once and cached on STATE for the process lifetime."""
     cached = getattr(STATE, "_smartrot_available", None)
     if cached is not None:
@@ -971,14 +971,14 @@ def _ambient_smart_available():
         with open(helper, "w") as fh:
             fh.write(SMARTROT_SOURCE)
         probe = subprocess.run(
-            ["python3.11", "-c", "import cv2; print(cv2.__version__)"],
+            ["python3", "-c", "import cv2; print(cv2.__version__)"],
             capture_output=True, text=True, timeout=30)
         ok = probe.returncode == 0
     except Exception as exc:
         log("ambient: smart-rotate probe failed:", exc)
     STATE._smartrot_available = ok
     log("ambient: smart-rotate face detection %s"
-        % ("available" if ok else "UNAVAILABLE (python3.11+cv2 missing)"))
+        % ("available" if ok else "UNAVAILABLE (python3+cv2 missing)"))
     return ok
 
 
@@ -989,7 +989,7 @@ def _ambient_smart_detect(path):
         return None
     try:
         proc = subprocess.run(
-            ["python3.11", _ambient_smartrot_path(), path],
+            ["python3", _ambient_smartrot_path(), path],
             capture_output=True, text=True, timeout=60)
         out = (proc.stdout or "").strip().splitlines()
         direction = int(out[-1]) if out else 0
