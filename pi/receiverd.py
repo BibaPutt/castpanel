@@ -1354,7 +1354,7 @@ def _ambient_props_off():
     _mpv_cmd("set_property", "image-display-duration", "inf")
     _mpv_cmd("set_property", "osd-align-y", "top")
     _mpv_cmd("set_property", "osd-duration", 5000)
-    _mpv_cmd("set_property", "vf", "")
+    _mpv_cmd("set_property", "vf", [])
     _mpv_cmd("set_property", "osd-msg1", "")
 
 
@@ -1393,8 +1393,7 @@ def _ambient_try_playlist():
     _pin_mirror_profile("16MiB", "16MiB")
     # Smooth blend transition: fade out/in around each 8s boundary
     # (no hard cut/flash). Removed again in _ambient_props_off.
-    _mpv_cmd("set_property", "vf", "")
-    _mpv_cmd("set_property", "vf",
+    _mpv_cmd("vf", "set",
              "fade=t=in:st=0:d=0.8,fade=t=out:st=7.2:d=0.8")
     first = photos[0][0]
     # Field (2026-12-16): right after the set_property burst the IPC
