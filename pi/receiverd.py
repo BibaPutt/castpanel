@@ -1271,21 +1271,22 @@ def _ambient_kick(reason):
 
 def render_ambient_ass(path, state, meta=None, index=None, total=None,
                        weather=None):
-    """Structured slideshow overlay (BitChord-clean): pairing-code
-    chip top-right while unpaired, per-photo date + album + counter
-    bottom-left, local weather bottom-right. Re-rendered by the OSD loop
-    whenever any element changes."""
+    """Structured slideshow overlay (BitChord-clean): IP +
+    pairing-code chip top-right (always visible, so a new phone can
+    pair without leaving the slideshow), per-photo date + album +
+    counter bottom-left, local weather bottom-right. Re-rendered by
+    the OSD loop whenever any element changes."""
     def esc(s):
         return (str(s).replace("\\", " ").replace("{", "")
                 .replace("}", "").replace("\n", " "))
 
     events = []
-    if not state.paired:
-        digits = " ".join(list(str(state.pair_code)))
-        events.append(
-            "Dialogue: 0,0:00:00.00,9:59:59.00,Code,,0,0,0,,"
-            "{\\pos(1244,28)\\an9\\fs17\\1c&HD8B49F&}PAIRING CODE\\N"
-            "{\\fs40\\1c&HFFFFFF&}%s" % esc(digits))
+    digits = " ".join(list(str(state.pair_code)))
+    events.append(
+        "Dialogue: 0,0:00:00.00,9:59:59.00,Code,,0,0,0,,"
+        "{\\pos(1244,28)\\an9\\fs18\\1c&HBBBBBB&}%s\\N"
+        "{\\fs15\\1c&HD8B49F&}PAIRING CODE\\N"
+        "{\\fs38\\1c&HFFFFFF&}%s" % (esc(primary_ip()), esc(digits)))
     if meta:
         date = ""
         if meta.get("date_ms"):
