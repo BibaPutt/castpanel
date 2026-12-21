@@ -38,6 +38,7 @@ object AdFreeResolver {
     @Volatile private var lastHls: String? = null
     @Volatile private var lastDash: String? = null
     @Volatile private var lastDurationSec = 0L
+    @Volatile private var lastIsLive = false
     @Volatile private var lastSkip: List<Pair<Double, Double>> = emptyList()
 
     private fun initOnce() {
@@ -50,28 +51,62 @@ object AdFreeResolver {
         }
     }
 
-    fun resolve(rawText: String, maxHeight: Int = LinkStreamPicker.MAX_HEIGHT): ResolveResult {
-        val url = extractUrl(rawText)
+    private fun resolveGoogleRedirect(url: String): String {
+        val u = runCatching { java.net.URI(url) }.getOrNull() ?: return url
+        val host = u.host?.lowercase() ?: ""
+        // google.com/url?q=...
+        if (host == "www.google.com" || host == "google.com") {
+            val q = (u.query ?: "").split('&').firstOrNull { it.startsWith("q=") }?.substring(2)
+            if (!q.isNullOrBlank()) {
+                return runCatching { java.net.URLDecoder.decode(q, "UTF-8") }.getOrDefault(q)
+            }
+        }
+        // follow redirects for share.google and other google share links
+        if (host == "share.google" || host.endsWith(".google.com") || host == "google.com") {
+            return try {
+                val client = okhttp3.OkHttpClient.Builder()
+                    .followRedirects(true)
+                    .connectTimeout(8, java.util.concurrent.TimeUnit.SECONDS)
+                    .readTimeout(8, java.util.concurrent.TimeUnit.SECONDS)
+                    .build()
+                val req = okhttp3.Request.Builder().url(url).get().build()
+                client.newCall(req).execute().use { resp ->
+                    resp.request.url.toString()
+                }
+            } catch (e: Throwable) {
+                url
+            }
+        }
+        return url
+    }
+
+    fun resolve(rawText: String, maxHeight: Int = 720): ResolveResult {
+        val raw = extractUrl(rawText)
             ?: return ResolveResult.Failed("no link found in the text")
+        val url = resolveGoogleRedirect(raw)
         if (!isYouTubeLink(url)) {
             lastMuxed = emptyList(); lastVideoOnly = emptyList()
             lastHls = null; lastDash = null; lastSkip = emptyList()
-            // Direct http(s) link (mp4/hls/…): handed to the Pi as-is.
+            // Direct media link (mp4/hls/…): handed to the Pi as-is.
             val lower = url.lowercase()
             if (lower.contains("widevine") || lower.contains("/drm/")) {
                 return ResolveResult.Failed("DRM-protected links are not supported")
+            }
+            if (!isDirectMediaUrl(url)) {
+                // Web page (movie site, embed, …): the Pi scrapes the page
+                // and plays the stream (web.play fallback) — never hand mpv
+                // an HTML page as if it were media.
+                return ResolveResult.Failed("web page link")
             }
             return ResolveResult.Success(
                 ResolvedLink(title = "", videoUrl = url, audioUrl = null,
                     vcodec = "", acodec = "", muxed = true),
             )
         }
-        initOnce()
         return try {
+            initOnce()
             val info = StreamInfo.getInfo(url)
-            if (info.streamType == StreamType.LIVE_STREAM) {
-                return ResolveResult.Failed("live streams are not supported yet")
-            }
+            val isLive = info.streamType == StreamType.LIVE_STREAM
             val muxed = info.videoStreams
                 .filter { it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP }
                 .map { it.toCandidate(muxed = true) }
@@ -86,6 +121,7 @@ object AdFreeResolver {
             lastHls = info.hlsUrl?.takeIf { it.isNotBlank() }
             lastDash = info.dashMpdUrl?.takeIf { it.isNotBlank() }
             lastDurationSec = info.duration
+            lastIsLive = isLive
             val picked = LinkStreamPicker.pick(
                 title = lastTitle,
                 muxed = muxed,
@@ -93,7 +129,7 @@ object AdFreeResolver {
                 audio = audio,
                 hlsUrl = lastHls,
                 dashMpdUrl = lastDash,
-                isLive = false,
+                isLive = isLive,
                 durationSec = info.duration,
                 maxHeight = maxHeight,
             )
@@ -112,8 +148,10 @@ object AdFreeResolver {
                 }
             }
             picked
-        } catch (e: Exception) {
-            Log.w(TAG, "resolve failed for $url: ${e.message}")
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            Log.e(TAG, "resolve failed for $url", e)
             val msg = e.message ?: ""
             val reason = when {
                 msg.contains("age", ignoreCase = true) ||
@@ -143,7 +181,7 @@ object AdFreeResolver {
         val picked = LinkStreamPicker.pick(
             title = lastTitle, muxed = lastMuxed, videoOnly = lastVideoOnly,
             audio = lastAudio, hlsUrl = lastHls, dashMpdUrl = lastDash,
-            isLive = false, durationSec = lastDurationSec, maxHeight = maxHeight,
+            isLive = lastIsLive, durationSec = lastDurationSec, maxHeight = maxHeight,
         )
         return when (picked) {
             is ResolveResult.Success ->

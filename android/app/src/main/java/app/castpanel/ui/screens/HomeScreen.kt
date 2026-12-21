@@ -8,6 +8,7 @@ import android.media.projection.MediaProjectionManager
 import android.provider.Settings as AndroidSettings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -35,7 +36,12 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -47,7 +53,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
@@ -61,6 +69,7 @@ import app.castpanel.ui.LinkUiState
 import app.castpanel.ui.components.ArtworkBackdrop
 import app.castpanel.ui.components.CastLaneUi
 import app.castpanel.ui.components.EmptyState
+import app.castpanel.ui.components.GlassCard
 import app.castpanel.ui.components.LaneChip
 import app.castpanel.ui.components.PillStyle
 import app.castpanel.ui.components.ReceiverChip
@@ -70,6 +79,10 @@ import app.castpanel.ui.components.TransportBar
 import app.castpanel.ui.components.WatchTransportBar
 import app.castpanel.ui.ControlTarget
 import app.castpanel.ui.theme.AccentRed
+import kotlinx.coroutines.delay
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /**
  * S1 — Home (Cast), PLAN.md §4.3, laid out like the BitChord now-playing
@@ -89,6 +102,7 @@ fun HomeScreen(
     var lane by remember { mutableStateOf(CastLaneUi.Auto) }
     var linkText by remember { mutableStateOf("") }
     var showAccessDialog by remember { mutableStateOf(false) }
+    var pendingAudioAfterVideo by remember { mutableStateOf(false) }
 
     val rows by state.rows.collectAsState()
     val controlStatus by state.controlStatus.collectAsState()
@@ -110,10 +124,42 @@ fun HomeScreen(
     val audioDiag by AudioCaptureState.diag.collectAsState()
     val transportNotice by state.transportNotice.collectAsState()
     val linkState by state.linkState.collectAsState()
+    val linkQuality by state.linkQuality.collectAsState()
+    val linkIsWeb by state.linkIsWeb.collectAsState()
     val controlTarget by state.controlTarget.collectAsState()
     val watchStatus by state.watchStatus.collectAsState()
     val sharedLink by state.sharedLink.collectAsState()
+    val artwork by state.artwork.collectAsState()
+    val ambientStatus by state.ambientStatus.collectAsState()
+    val recentLinks by state.recentLinks.collectAsState()
     val context = LocalContext.current
+
+    // Refresh Pi idle-screen status while Home is visible and paired.
+    val pairedHost = rows.firstOrNull { it.paired }?.host
+    LaunchedEffect(pairedHost) {
+        if (pairedHost != null) {
+            while (true) {
+                state.refreshAmbient()
+                delay(15_000)
+            }
+        }
+    }
+
+    // Smooth progress between MediaController updates while playing.
+    var livePosMs by remember { mutableStateOf(nowPlaying.positionMs) }
+    LaunchedEffect(nowPlaying.positionMs, nowPlaying.isPlaying, nowPlaying.durationMs) {
+        val base = nowPlaying.positionMs
+        val start = android.os.SystemClock.elapsedRealtime()
+        livePosMs = base
+        if (!nowPlaying.isPlaying) return@LaunchedEffect
+        while (true) {
+            delay(500)
+            val p = base + (android.os.SystemClock.elapsedRealtime() - start)
+            livePosMs = if (nowPlaying.durationMs > 0) {
+                p.coerceAtMost(nowPlaying.durationMs)
+            } else p
+        }
+    }
 
     // M2 Lane B: RECORD_AUDIO first (Android 11+ requires a runtime grant for
     // playback capture; manifest alone gives AudioFlinger app-op 27 denial),
@@ -141,9 +187,9 @@ fun HomeScreen(
         val data = result.data
         if (result.resultCode == Activity.RESULT_OK && data != null) {
             state.startCastVideo(result.resultCode, data)
-            // Audio rides the same consent: start Lane B too so Pi merged
-            // A/V sync (audio delayed 350 ms in the TS muxer) has sound.
-            state.startCast(result.resultCode, data)
+            // A MediaProjection consent result is single-use. Do NOT pass
+            // this data to Lane B: request a fresh consent for audio below.
+            pendingAudioAfterVideo = true
         } else {
             VideoCaptureState.error.value =
                 "Permission denied — screen-capture consent is required to cast video."
@@ -175,6 +221,19 @@ fun HomeScreen(
                 PackageManager.PERMISSION_GRANTED ->
                 notifyPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             else -> launchConsent()
+        }
+    }
+    // After video starts, run the normal audio permission + SECOND consent
+    // chain. The first consent was consumed by VideoCaptureService.
+    LaunchedEffect(pendingAudioAfterVideo) {
+        if (!pendingAudioAfterVideo) return@LaunchedEffect
+        pendingAudioAfterVideo = false
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            recordPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        } else {
+            launchConsent()
         }
     }
     fun requestCast() {
@@ -243,11 +302,28 @@ fun HomeScreen(
     val primaryRow = rows.firstOrNull()
     val pairedRow = rows.firstOrNull { it.paired }
     val connected = controlStatus == ControlStatus.Connected
-    val linkPlaying = linkState is LinkUiState.Playing
+    val linkStateNow = linkState
+    val linkPlaying = linkStateNow is LinkUiState.Playing
+    // Header shows the TV player when the Pi owns the transport bar.
+    val tvTitle = if (controlTarget == ControlTarget.Pi) {
+        watchStatus?.title?.ifBlank { null }
+    } else null
+    val headerTitle = tvTitle
+        ?: nowPlaying.title.ifBlank {
+            if (linkStateNow is LinkUiState.Playing) linkStateNow.title else ""
+        }
+    val headerSubtitle = when {
+        tvTitle != null -> "Playing on TV"
+        nowPlaying.artist.isNotBlank() -> nowPlaying.artist
+        nowPlaying.appLabel.isNotBlank() -> nowPlaying.appLabel
+        linkPlaying -> "TV player"
+        else -> "—"
+    }
 
     ArtworkBackdrop(
         modifier = modifier.fillMaxSize(),
         artColors = listOf(Color(0xFF7A1E2B), Color(0xFF1E3A5F), Color(0xFF3A2B12)),
+        artwork = artwork,
     ) {
         Column(
             modifier = Modifier
@@ -305,7 +381,7 @@ fun HomeScreen(
 
             Spacer(Modifier.height(22.dp))
 
-            // Rounded-square artwork placeholder (M1 gate note) with the
+            // Rounded-square artwork: real sleeve when available, with the
             // BitChord "Top Picks" style bottom-left overlay caption.
             Box(
                 modifier = Modifier
@@ -313,35 +389,57 @@ fun HomeScreen(
                     .height(280.dp)
                     .clip(RoundedCornerShape(24.dp)),
             ) {
-                ArtworkBackdrop(
-                    modifier = Modifier.fillMaxSize(),
-                    artColors = listOf(
-                        Color(0xFF8A2432), Color(0xFF274B73), Color(0xFF4A3517),
-                    ),
-                )
-                Box(
-                    modifier = Modifier.fillMaxSize(),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.MusicNote,
-                        contentDescription = null,
-                        tint = Color.White.copy(alpha = 0.55f),
-                        modifier = Modifier.size(72.dp),
+                if (artwork != null) {
+                    Image(
+                        bitmap = artwork!!,
+                        contentDescription = "Album artwork",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
                     )
+                } else {
+                    ArtworkBackdrop(
+                        modifier = Modifier.fillMaxSize(),
+                        artColors = listOf(
+                            Color(0xFF8A2432), Color(0xFF274B73), Color(0xFF4A3517),
+                        ),
+                    )
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.MusicNote,
+                            contentDescription = null,
+                            tint = Color.White.copy(alpha = 0.55f),
+                            modifier = Modifier.size(72.dp),
+                        )
+                    }
                 }
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(
+                                    Color.Transparent,
+                                    Color.Black.copy(alpha = 0.10f),
+                                    Color.Black.copy(alpha = 0.72f),
+                                ),
+                            ),
+                        ),
+                )
                 Column(
                     modifier = Modifier
                         .align(Alignment.BottomStart)
                         .padding(18.dp),
                 ) {
                     Text(
-                        text = "Now playing",
+                        text = if (tvTitle != null) "On TV" else "Now playing",
                         style = MaterialTheme.typography.bodySmall,
                         color = Color.White.copy(alpha = 0.75f),
                     )
                     Text(
-                        text = nowPlaying.title.ifBlank { "Nothing playing" },
+                        text = headerTitle.ifBlank { "Nothing playing" },
                         style = MaterialTheme.typography.headlineSmall
                             .copy(fontWeight = FontWeight.Bold),
                         color = Color.White,
@@ -359,13 +457,13 @@ fun HomeScreen(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = nowPlaying.title.ifBlank { "No track" },
+                        text = headerTitle.ifBlank { "No track" },
                         style = MaterialTheme.typography.headlineSmall,
                         color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,
                     )
                     Text(
-                        text = nowPlaying.artist.ifBlank { nowPlaying.appLabel }.ifBlank { "—" },
+                        text = headerSubtitle,
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
@@ -398,15 +496,16 @@ fun HomeScreen(
             }
 
             Spacer(Modifier.height(18.dp))
-            SeekBar(
-                progressFraction = if (nowPlaying.durationMs > 0) {
-                    (nowPlaying.positionMs.toFloat() / nowPlaying.durationMs).coerceIn(0f, 1f)
-                } else 0f,
-                positionLabel = fmtMs(nowPlaying.positionMs),
-                durationLabel = fmtMs(nowPlaying.durationMs),
-            )
-
-            Spacer(Modifier.height(6.dp))
+            if (controlTarget != ControlTarget.Pi) {
+                SeekBar(
+                    positionMs = if (videoLive) 0L else livePosMs,
+                    durationMs = if (videoLive) 0L else nowPlaying.durationMs,
+                    enabled = !videoLive && nowPlaying.hasSession && nowPlaying.canSeek &&
+                        nowPlaying.durationMs > 0,
+                    onSeek = state::transportSeekTo,
+                )
+                Spacer(Modifier.height(6.dp))
+            }
             // WH025 PATCH: exactly one control target. Pi -> TV player
             // bar from Pi watch.status; mirror LIVE -> disabled bar;
             // otherwise the phone source bar (unchanged).
@@ -478,6 +577,52 @@ fun HomeScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                }
+            }
+
+            // Queue from the source app's media session (when published).
+            if (controlTarget != ControlTarget.Pi && !videoLive &&
+                nowPlaying.upNext.isNotEmpty()
+            ) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = "Up next",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                nowPlaying.upNext.take(3).forEach { item ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { state.transportPlayQueueItem(item.id) }
+                            .padding(horizontal = 4.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.PlayArrow,
+                            contentDescription = "Play ${item.title}",
+                            tint = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = item.title,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                            )
+                            if (item.subtitle.isNotBlank() && item.subtitle != item.title) {
+                                Text(
+                                    text = item.subtitle,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
@@ -562,6 +707,61 @@ fun HomeScreen(
                 Spacer(Modifier.height(18.dp))
             }
 
+            // Quick ambient controls for the TV idle screen.
+            if (pairedRow != null && connected) {
+                val amb = ambientStatus
+                GlassCard(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "TV idle screen",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            Text(
+                                text = when {
+                                    amb == null -> "Loading status from the Pi…"
+                                    amb.enabled -> "Ambient slideshow · ${amb.photos} photos"
+                                    else -> "Pairing card"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Switch(
+                            checked = amb?.enabled == true,
+                            enabled = amb != null,
+                            onCheckedChange = { state.setAmbientEnabled(it) },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = MaterialTheme.colorScheme.surface,
+                                checkedTrackColor = MaterialTheme.colorScheme.onSurface,
+                                uncheckedThumbColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                uncheckedTrackColor = MaterialTheme.colorScheme.surfaceVariant,
+                            ),
+                        )
+                    }
+                    if (amb?.enabled == true && amb.screen == "ambient") {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            TextButton(
+                                onClick = { state.ambientPrev() },
+                                modifier = Modifier.weight(1f),
+                            ) { Text("Previous photo") }
+                            TextButton(
+                                onClick = { state.ambientNext() },
+                                modifier = Modifier.weight(1f),
+                            ) { Text("Next photo") }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(14.dp))
+            }
+
             val shownError = castError ?: videoError
             if (shownError != null) {
                 Text(
@@ -579,7 +779,7 @@ fun HomeScreen(
                 OutlinedTextField(
                     value = linkText,
                     onValueChange = { linkText = it },
-                    label = { Text("Paste a YouTube or direct link") },
+                    label = { Text("Paste a YouTube, website or direct link") },
                     placeholder = { Text("https://youtu.be/…") },
                     singleLine = false,
                     maxLines = 2,
@@ -627,7 +827,8 @@ fun HomeScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                linkState is LinkUiState.Playing -> {
+                linkState is LinkUiState.Playing || linkState is LinkUiState.Resolving ||
+                    linkState is LinkUiState.WaitingPiAck -> {
                     SquirclePill(
                         text = "Stop link",
                         style = PillStyle.Secondary,
@@ -635,16 +836,55 @@ fun HomeScreen(
                         onClick = state::stopLink,
                     )
                     Spacer(Modifier.height(10.dp))
-                    val playTitle = (linkState as LinkUiState.Playing).title
+                    val playTitle = (linkState as? LinkUiState.Playing)?.title.orEmpty()
                     Text(
                         text = if (playTitle.isNotBlank()) {
-                            "Playing on TV (ad-free): $playTitle. This phone can lock — playback continues on the TV."
+                            "Playing on TV: $playTitle. This phone can lock — playback continues on the TV."
                         } else {
-                            "Playing on TV (ad-free). This phone can lock — playback continues on the TV."
+                            "Playing on TV. This phone can lock — playback continues on the TV."
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    if (!linkIsWeb) {
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            text = "Video quality on the TV",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf(0 to "Auto", 720 to "720p", 1080 to "1080p")
+                                .forEach { (height, label) ->
+                                    val selected = (height == 0 && linkQuality.isBlank()) ||
+                                        (height > 0 && linkQuality == label)
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .background(
+                                                if (selected) MaterialTheme.colorScheme.onSurface
+                                                else MaterialTheme.colorScheme.surfaceVariant,
+                                            )
+                                            .clickable { state.setLinkQuality(height) }
+                                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                                    ) {
+                                        Text(
+                                            text = label,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = if (selected) MaterialTheme.colorScheme.surface
+                                            else MaterialTheme.colorScheme.onSurface,
+                                        )
+                                    }
+                                }
+                        }
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = "The TV restarts the video at the chosen quality and keeps your place.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
                 live || videoLive -> {
                     SquirclePill(
@@ -722,7 +962,7 @@ fun HomeScreen(
                         text = if (lane == CastLaneUi.App) {
                             "Captures the app you pick (YouTube, Flikora…) and shows it on the TV. Video stops when the phone locks."
                         } else if (lane == CastLaneUi.Link) {
-                            "YouTube links resolve on this phone and play ad-free on the TV; direct MP4/HLS links play as-is. The phone screen can lock."
+                            "YouTube links resolve ad-free; direct MP4/HLS links and website pages play on the TV through its own resolver when the phone cannot read them. The phone screen can lock."
                         } else if (mediaAccess) {
                             "Streams whitelisted apps' audio to the TV. Android cannot mute a single app — sound also plays on this phone (Settings can mute all media while casting)."
                         } else {
@@ -756,9 +996,75 @@ fun HomeScreen(
                 }
             }
 
+            // Recent link casts: one tap sends the same link again.
+            if (recentLinks.isNotEmpty() && !live && !videoLive && !linkPlaying &&
+                linkState !is LinkUiState.Resolving && linkState !is LinkUiState.WaitingPiAck
+            ) {
+                Spacer(Modifier.height(18.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Recent links",
+                        style = MaterialTheme.typography.headlineSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    TextButton(onClick = state::clearRecentLinks) { Text("Clear") }
+                }
+                recentLinks.take(5).forEach { item ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable {
+                                lane = CastLaneUi.Link
+                                state.castRecentLink(item)
+                            }
+                            .padding(horizontal = 4.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.PlayArrow,
+                            contentDescription = "Send link again",
+                            tint = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = item.title.ifBlank { item.text },
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                            )
+                            if (item.title.isNotBlank()) {
+                                Text(
+                                    text = item.text,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                        Text(
+                            text = fmtRecentTime(item.savedAtMs),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+
             Spacer(Modifier.height(28.dp))
         }
     }
+}
+
+private fun fmtRecentTime(ms: Long): String {
+    if (ms <= 0L) return ""
+    return SimpleDateFormat("d MMM, HH:mm", Locale.US).format(Date(ms))
 }
 
 private fun fmtMs(ms: Long): String {
@@ -804,37 +1110,56 @@ private fun CircleAction(
     }
 }
 
-/** Thick white seek bar like the BitChord player (custom, non-interactive). */
+/** Thick white seek bar like the BitChord player; seekable when the
+ * source session advertises ACTION_SEEK_TO. */
 @Composable
-private fun SeekBar(progressFraction: Float, positionLabel: String, durationLabel: String) {
+private fun SeekBar(
+    positionMs: Long,
+    durationMs: Long,
+    enabled: Boolean,
+    onSeek: (Long) -> Unit,
+) {
+    var scrubFrac by remember { mutableStateOf<Float?>(null) }
+    val dur = durationMs.coerceAtLeast(0L)
+    val shownMs = if (scrubFrac != null && dur > 0) {
+        (scrubFrac!! * dur).toLong()
+    } else positionMs
+    val frac = if (dur > 0) {
+        (positionMs.toFloat() / dur).coerceIn(0f, 1f)
+    } else 0f
+    val sliderValue = scrubFrac ?: frac
     Column(modifier = Modifier.fillMaxWidth()) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(5.dp)
-                .clip(CircleShape)
-                .background(Color.White.copy(alpha = 0.25f)),
-        ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth(progressFraction)
-                    .height(5.dp)
-                    .clip(CircleShape)
-                    .background(Color.White),
-            )
-        }
-        Spacer(Modifier.height(7.dp))
+        Slider(
+            value = sliderValue,
+            onValueChange = { if (enabled) scrubFrac = it },
+            onValueChangeFinished = {
+                val f = scrubFrac
+                scrubFrac = null
+                if (enabled && f != null && dur > 0) onSeek((f * dur).toLong())
+            },
+            enabled = enabled,
+            valueRange = 0f..1f,
+            modifier = Modifier.fillMaxWidth(),
+            colors = SliderDefaults.colors(
+                thumbColor = Color.White,
+                activeTrackColor = Color.White,
+                inactiveTrackColor = Color.White.copy(alpha = 0.25f),
+                disabledThumbColor = Color.White.copy(alpha = 0.45f),
+                disabledActiveTrackColor = Color.White.copy(alpha = 0.55f),
+                disabledInactiveTrackColor = Color.White.copy(alpha = 0.18f),
+            ),
+        )
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Text(
-                text = positionLabel,
+                text = fmtMs(shownMs),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurface,
             )
             Text(
-                text = durationLabel,
+                text = fmtMs(dur),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

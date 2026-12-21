@@ -1,6 +1,6 @@
 {
   "run_at": "20261214-195147",
-  "pi": "192.168.0.109",
+  "pi": "192.168.1.17",
   "results": [
     {
       "id": "A1",
@@ -18,7 +18,7 @@
       "id": "T-01",
       "desc": "wire SDP says PT 96 / MPEG4-GENERIC / AAC-hbr / rtpPort 50002",
       "status": "PASS",
-      "evidence": "checks={'OPTIONS 200': True, 'm=audio 96': True, 'rtpmap MPEG4-GENERIC': True, 'fmtp aac-hbr': True, 'rtp port 50002': True}; sdp_head=b'RTSP/1.0 200 OK\\r\\nCSeq: 2\\r\\nContent-Type: application/sdp\\r\\nContent-Length: 330\\r\\n\\r\\nv=0\\r\\no=- 0 0 IN IP4 192.168.0.109\\r\\ns=CastPanel Lane B\\r\\ni=laneb\\r\\nc=IN IP4 192.168'"
+      "evidence": "checks={'OPTIONS 200': True, 'm=audio 96': True, 'rtpmap MPEG4-GENERIC': True, 'fmtp aac-hbr': True, 'rtp port 50002': True}; sdp_head=b'RTSP/1.0 200 OK\\r\\nCSeq: 2\\r\\nContent-Type: application/sdp\\r\\nContent-Length: 330\\r\\n\\r\\nv=0\\r\\no=- 0 0 IN IP4 192.168.1.17\\r\\ns=CastPanel Lane B\\r\\ni=laneb\\r\\nc=IN IP4 192.168'"
     },
     {
       "id": "T-03",

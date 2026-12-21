@@ -30,10 +30,13 @@ import threading
 import time
 import zlib
 import datetime
+import random
 import re
 import urllib.error
 import urllib.request
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import iptv  # pi/iptv.py: Live TV catalogue, HLS and web resolver
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 SETTINGS_PATH = os.path.join(BASE_DIR, "settings.json")
@@ -54,6 +57,7 @@ IDLE_PNG_PATH = os.path.join(SCREENS_DIR, "idle.png")
 IDLE_ASS_PATH = os.path.join(SCREENS_DIR, "idle.ass")
 CONNECTING_MP4_PATH = os.path.join(SCREENS_DIR, "connecting.mp4")
 NOWPLAYING_PNG_PATH = os.path.join(SCREENS_DIR, "nowplaying.png")
+NOWPLAYING_JPG_PATH = os.path.join(SCREENS_DIR, "nowplaying.jpg")
 NOWPLAYING_ASS_PATH = os.path.join(RUNTIME_DIR, "nowplaying.ass")
 SCREENS_META_PATH = os.path.join(SCREENS_DIR, "screens.meta.json")
 REMOTE_KEYS_PATH = "/tmp/castpanel-remote.keys"
@@ -78,10 +82,44 @@ def _ambient_dir():
 AMBIENT_DIR = _ambient_dir()
 AMBIENT_INDEX_PATH = os.path.join(AMBIENT_DIR, "ambient_index.json")
 AMBIENT_ASS_PATH = os.path.join(RUNTIME_DIR, "ambient.ass")
+PREVIEW_JPG_PATH = os.path.join(RUNTIME_DIR, "preview.jpg")
 AMBIENT_WEATHER_CITY = "Nerul"  # local-weather label on the TV overlay
-AMBIENT_MAX_PHOTOS = 300
-AMBIENT_MAX_BYTES = 400 * 1024 * 1024
+def _env_int(name, default):
+    try:
+        return int(os.environ.get(name, "") or default)
+    except (TypeError, ValueError):
+        return default
+
+
+AMBIENT_MAX_PHOTOS = max(1, _env_int("CASTPANEL_AMBIENT_MAX_PHOTOS", 8000))
+AMBIENT_MAX_BYTES = max(64 * 1024 * 1024,
+                        _env_int("CASTPANEL_AMBIENT_MAX_BYTES",
+                                 3 * 1024 * 1024 * 1024))
 AMBIENT_LINK_ERROR = "Make the album link public in Google Photos"
+AMBIENT_RETRY_SECONDS = 10.0
+
+# Authoritative TV state (P0 state machine). Keep the legacy `screen` field
+# for existing clients/tests; `phase` is the single decision state.
+PHASE_BOOT = "BOOT"
+PHASE_IDLE = "IDLE"
+PHASE_AMBIENT_STARTING = "AMBIENT_STARTING"
+PHASE_AMBIENT_ACTIVE = "AMBIENT_ACTIVE"
+PHASE_PLAYBACK_STARTING = "PLAYBACK_STARTING"
+PHASE_PLAYBACK_ACTIVE = "PLAYBACK_ACTIVE"
+PHASE_STOPPING = "STOPPING"
+PHASE_RECOVERING = "RECOVERING"
+PHASE_ERROR = "ERROR"
+PHASES = {"BOOT", "IDLE", "AMBIENT_STARTING", "AMBIENT_ACTIVE",
+         "PLAYBACK_STARTING", "PLAYBACK_ACTIVE", "STOPPING",
+         "RECOVERING", "ERROR"}
+
+# Bluetooth headphone audio (Phase 2): the Pi owns pairing + A2DP output.
+# mpv keeps video on HDMI and switches only its audio device to bluealsa.
+BT_TV_DEVICE = "alsa/plughw:CARD=vc4hdmi,DEV=0"
+BT_AO_PREFIX = "alsa/bluealsa:DEV="
+BT_SCAN_SECONDS = 12
+BT_DEVICE_INFO_TTL = 60.0
+BT_REFRESH_MIN_SEC = 2.0
 
 SERVICE_TYPE = "_castpanel._tcp.local"
 MDNS_GROUP = "224.0.0.251"
@@ -111,6 +149,67 @@ def save_json(path, data):
     os.replace(tmp, path)
 
 
+class WsRegistry:
+    """Thread-safe registry of authenticated /control WebSocket clients.
+
+    Every state push goes to every connected phone (multi-device sync).
+    A sender that raises is dropped: its socket is gone. The registry
+    never holds the HTTP handler, only its thread-safe _send_json bound
+    method, so a dead client cannot keep a request thread alive.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._clients = {}
+        self._next_id = 0
+
+    def add(self, sender):
+        with self._lock:
+            self._next_id += 1
+            cid = self._next_id
+            self._clients[cid] = sender
+        return cid
+
+    def remove(self, cid):
+        if cid is None:
+            return
+        with self._lock:
+            self._clients.pop(cid, None)
+
+    def count(self):
+        with self._lock:
+            return len(self._clients)
+
+    def senders(self):
+        with self._lock:
+            return list(self._clients.items())
+
+    def broadcast(self, payload):
+        dead = []
+        for cid, sender in self.senders():
+            try:
+                sender(payload)
+            except Exception:
+                dead.append(cid)
+        for cid in dead:
+            self.remove(cid)
+        return len(dead)
+
+
+class _WsLease:
+    """Local guard: unregisters the WS client when serve_ws returns."""
+
+    def __init__(self, registry, cid):
+        self.registry = registry
+        self.cid = cid
+
+    def __del__(self):
+        try:
+            self.registry.remove(self.cid)
+        except Exception:
+            pass
+
+
 class ReceiverState:
     """Pairing code, token, lockout — persisted where it must survive."""
 
@@ -132,7 +231,10 @@ class ReceiverState:
         # M2 runtime state (not persisted)
         self.casting = False
         self.cast_meta = {}
-        self.ws_sender = None
+        self.ws_sender = None  # legacy: last authenticated sender (unused)
+        self.ws_clients = WsRegistry()
+        self.revision = 0
+        self.session_id = ""
         self.session_sample_rate = 48000
         # Optional routed-setup discovery: phone IPs to unicast-announce to
         # (settings.json "announceUnicastTo"). Empty = multicast only.
@@ -162,6 +264,7 @@ class ReceiverState:
         self.ambient_names = {}       # url -> owner-given album name
         self.ambient_active = []     # urls selected to play; [] = all albums
         self.ambient_smart_rotate = False  # face-detection auto-rotate
+        self.ambient_temp_photo_token = 0
         self.ambient_order = None    # shuffled playlist paths this session
         self.ambient_albums = {}      # url -> {title, album_id, error, fetched, total_on_page, items:[{id,file,date_ms}]}
         self.ambient_last_sync = None
@@ -172,6 +275,7 @@ class ReceiverState:
         self.pi_temp_at = 0.0
         self.weather_text = None
         self.weather_at = 0.0
+        self.weather_fail_at = 0.0
         self.pi_stats_cache = None    # (wall_time, dict) 1 s cache
         self.pi_cpu_last = None       # (total_jiffies, idle_jiffies)
         self.pi_net_last = None       # (wall_time, rx_bytes, tx_bytes)
@@ -185,7 +289,23 @@ class ReceiverState:
         # Lane AF-2 (link casting): phone-resolved direct stream URL.
         self.link_active = False
         self.link_title = ""
+        self.link_kind = "link"   # link | live | movie | web
         self.link_skip = []  # [(start,end)] SponsorBlock-style segments
+        self.link_source = ""      # original page/video URL (kind hint)
+        self.link_thumb_url = ""   # media session artwork (YouTube hqdefault)
+        self.link_is_live = False  # live: duration unknown, no seek
+        # Live TV / local movies / web fallback (Phases 1-7)
+        self.live_channel_id = ""
+        self.live_error = None
+        self.live_codec_warning = ""
+        self.live_streams = []
+        self.live_stream_idx = 0
+        self.live_urls_left = []
+        self.live_attempts = 0
+        self.live_source_name = ""
+        self.live_source_count = 0
+        self.media_path = ""
+        self.media_title = ""
         # WH024 watch mode: ABR-lite ladder + resume bookkeeping.
         self.watch_rung = ""          # 480p|720p|1080p ("" = not watch)
         self.watch_target_bps = 0     # picked stream bitrate (ABR yardstick)
@@ -198,7 +318,10 @@ class ReceiverState:
         self.watch_throttled_at = 0.0
         self.link_duration = 0.0      # duration of the current link load
         # WH021 single-mpv runtime state + Task-4 measurement counters.
-        self.screen = "boot"  # boot|idle|connecting|playing|audio|link
+        self.screen = "boot"  # legacy compatibility: boot|idle|ambient|connecting|playing|audio|link
+        self.phase = PHASE_BOOT  # authoritative state machine state
+        self.ambient_retry_at = 0.0
+        self.ambient_last_fail = None
         self.session_gen = 0  # bumped per session start/stop (writer guard)
         self.live_queue = None
         self.live_started = False
@@ -207,6 +330,18 @@ class ReceiverState:
                           "vIdr": 0, "pushMs": 0}
         self.mpv_pid = 0
         self.mpv_up = False
+        # Bluetooth audio state (persisted: bluetoothEnabled, bluetoothLastAddress)
+        self.bt_enabled = bool(settings.get("bluetoothEnabled", False))
+        self.bt_last_mac = str(settings.get("bluetoothLastAddress", "") or "").upper()
+        self.bt_busy = None
+        self.bt_error = None
+        self.bt_scanning = False
+        self.bt_devices = []
+        self.bt_connected_mac = None
+        self.bt_battery = None
+        self.bt_route = "tv"
+        self.bt_audio_device = BT_TV_DEVICE
+        self.bt_adapter = {"present": False, "powered": False, "name": "", "address": ""}
 
     def _write_code_file(self):
         # Convenience copy for headless debugging over SSH (the TV shows it too).
@@ -290,6 +425,8 @@ class ReceiverState:
 
 
 STATE = None  # set in main()
+IPTV = None  # iptv.Catalogue, created in main()
+MEDIA_ROOT = None  # local movies folder, created in main()
 CAST_LOCK = threading.Lock()
 # WH021: mpv is owned by its own systemd unit. receiverd sends IPC
 # transitions only and watches IPC health (crash -> unit respawn ->
@@ -378,7 +515,7 @@ def render_idle_ass(path, state):
         return (str(s).replace("\\", " ").replace("{", "")
                 .replace("}", "").replace("\n", " "))
 
-    hint = "%s \u00b7 Open CastPanel \u2192 Receivers \u2192 Add receiver" % primary_ip()
+    hint = "%s \u00b7 Open CastPanel \u2192 Receivers \u2192 Pair new receiver" % primary_ip()
     content = """[Script Info]
 ScriptType: v4.00+
 PlayResX: 1280
@@ -479,13 +616,31 @@ def ensure_runtime_dirs():
             log("fifo create failed (%s):" % fifo, exc)
 
 
+MPV_CONNECT_LOCK = threading.Lock()
+
+
+def _mpv_connect(sock, path):
+    """Serialize UNIX IPC connects; mpv's tiny listen backlog can reject
+    overlapping property polls with EAGAIN while a stream is switching."""
+    deadline = time.monotonic() + 2.0
+    while True:
+        try:
+            with MPV_CONNECT_LOCK:
+                sock.connect(path)
+            return
+        except OSError as exc:
+            if exc.errno not in (11, 35) or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.025)
+
+
 def mpv_ipc(path, command, reply=False):
     """Send one mpv IPC JSON command; optionally read a reply line."""
     sock = None
     try:
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.settimeout(2)
-        sock.connect(path)
+        _mpv_connect(sock, path)
         sock.sendall((json.dumps({"command": command}) + "\n").encode("utf-8"))
         if reply:
             data = sock.recv(65536)
@@ -507,6 +662,22 @@ def _mpv_cmd(*command):
     return mpv_ipc(MPV_IPC_PATH, list(command))
 
 
+def _probe_video_height(url):
+    """Best-effort height probe via ffprobe; returns 0 on failure."""
+    import subprocess
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=height", "-of", "csv=p=0", str(url)],
+            capture_output=True, text=True, timeout=6)
+        for tok in (out.stdout or "").split():
+            if tok.isdigit():
+                return int(tok)
+    except Exception:
+        pass
+    return 0
+
+
 def _mpv_get(prop):
     # Read lines until the reply (request_id present): during loads
     # mpv interleaves event lines on the socket; a single-recv
@@ -517,7 +688,7 @@ def _mpv_get(prop):
     try:
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.settimeout(3)
-        sock.connect(MPV_IPC_PATH)
+        _mpv_connect(sock, MPV_IPC_PATH)
         sock.sendall((json.dumps({"command": ["get_property", prop]}) + "\n").encode("utf-8"))
         buf = b""
         for _ in range(16):
@@ -565,7 +736,7 @@ def mpv_loadfile(path, options=None):
     try:
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.settimeout(3)
-        sock.connect(MPV_IPC_PATH)
+        _mpv_connect(sock, MPV_IPC_PATH)
         sock.sendall((json.dumps({"command": cmd}) + "\n").encode("utf-8"))
         buf = b""
         for _ in range(16):
@@ -659,15 +830,73 @@ def _pin_mirror_profile(max_bytes="8MiB", back_bytes="2MiB"):
     _mpv_cmd("set_property", "demuxer-max-back-bytes", back_bytes)
 
 
+# TV screen preview for the phone (GET /screen.jpg). mpv writes one
+# JPEG on demand; throttled so repeated phone polls never stress the Pi.
+_PREVIEW_LOCK = threading.Lock()
+_preview_cache = {"at": 0.0, "data": None}
+
+
+def _screen_preview_jpeg():
+    """JPEG preview of what the TV is showing, or None.
+    mpv screenshot-to-file returns a black video plane on this Pi's DRM
+    setup, so ambient serves a 640x360 copy of the current photo and the
+    audio lane serves its rendered now-playing card."""
+    with _PREVIEW_LOCK:
+        now = time.time()
+        cached = _preview_cache.get("data")
+        if cached and now - _preview_cache.get("at", 0.0) < 1.5:
+            return cached
+        data = None
+        if STATE.screen == "ambient" and not STATE.casting and not STATE.link_active:
+            path = _mpv_get("path")
+            if path and os.path.exists(path):
+                try:
+                    import io
+                    from PIL import Image
+                    with Image.open(path) as im:
+                        im = im.convert("RGB")
+                        im.thumbnail((640, 360))
+                        buf = io.BytesIO()
+                        im.save(buf, "JPEG", quality=72)
+                        data = buf.getvalue()
+                except Exception:
+                    try:
+                        if os.path.getsize(path) <= 4_000_000:
+                            with open(path, "rb") as fh:
+                                data = fh.read()
+                    except OSError:
+                        data = None
+        elif STATE.screen == "audio" and os.path.exists(NOWPLAYING_JPG_PATH):
+            try:
+                with open(NOWPLAYING_JPG_PATH, "rb") as fh:
+                    data = fh.read()
+            except OSError:
+                data = None
+        if data:
+            _preview_cache["at"] = now
+            _preview_cache["data"] = data
+        return data
+
+
 def to_idle(reason):
-    """Loadfile the idle card in the SAME mpv (no restart, no flash).
+    """Loadfile the idle card/ambient in the SAME mpv (no restart, no flash).
     Replacing the file also drops any audio-add'ed FIFO tracks.
-    WH026: with ambient enabled and photos downloaded, the idle
-    screen is the ambient slideshow instead of the pairing card."""
+    This is the only function that chooses the idle screen. It is guarded by
+    MPV_TRANSITION_LOCK and obeys the desired ambient flag at execution time."""
     with MPV_TRANSITION_LOCK:
-        if _ambient_try_playlist():
-            log("mpv -> ambient (%s)" % reason)
-            return
+        if STATE.ambient_enabled and not STATE.casting and not STATE.link_active:
+            STATE.phase = PHASE_AMBIENT_STARTING
+            if _ambient_try_playlist():
+                STATE.ambient_retry_at = 0.0
+                STATE.ambient_last_fail = None
+                log("mpv -> ambient (%s)" % reason)
+                _broadcast_snapshot()
+                return
+            STATE.ambient_last_fail = time.time()
+            STATE.ambient_retry_at = time.monotonic()
+            STATE.phase = PHASE_RECOVERING
+        else:
+            STATE.phase = PHASE_IDLE
         _ambient_props_off()
         _mpv_cmd("set_property", "pause", False)
         _mpv_cmd("set_property", "speed", 1)
@@ -693,7 +922,33 @@ def to_idle(reason):
         _watch_lua_end()
         _stats_cmd(False)
         STATE.screen = "idle"
-        log("mpv -> idle (%s) ok=%s" % (reason, ok))
+        if STATE.phase != PHASE_RECOVERING:
+            STATE.phase = PHASE_IDLE
+        log("mpv -> idle (%s) ok=%s phase=%s" % (reason, ok, STATE.phase))
+    _broadcast_snapshot()
+
+
+def _ambient_retry_if_idle():
+    """Retry ambient without reloading the idle card (prevents flicker and
+    lets a late photo download or recovered IPC restore the slideshow)."""
+    if STATE.casting or STATE.link_active or STATE.screen != "idle":
+        return False
+    if not STATE.ambient_enabled:
+        return False
+    with MPV_TRANSITION_LOCK:
+        if (STATE.casting or STATE.link_active or STATE.screen != "idle"
+                or not STATE.ambient_enabled):
+            return False
+        STATE.phase = PHASE_AMBIENT_STARTING
+        if _ambient_try_playlist():
+            STATE.ambient_retry_at = 0.0
+            STATE.ambient_last_fail = None
+            log("mpv -> ambient (retry)")
+            return True
+        STATE.ambient_last_fail = time.time()
+        STATE.ambient_retry_at = time.monotonic()
+        STATE.phase = PHASE_RECOVERING
+        return False
 
 
 # ---------------------------------------------------------------- ambient idle (WH026)
@@ -767,25 +1022,57 @@ def _ambient_data_arrays(html):
     return arrays
 
 
+def _ambient_is_video(node):
+    """Explicit video/metadata guard: never download a video as a photo.
+    Google Photos share payloads carry video duration in node[9]
+    (key 76647426); videos also lack integer photo width/height."""
+    if not isinstance(node, list):
+        return False
+    if len(node) > 9 and isinstance(node[9], dict):
+        if "76647426" in node[9]:
+            return True
+        mime = str(node[9].get("mimeType") or node[9].get("mime") or "").lower()
+        if mime.startswith("video/") or mime.startswith("audio/"):
+            return True
+    if len(node) > 1 and isinstance(node[1], list) and len(node[1]) >= 3:
+        if not (isinstance(node[1][1], (int, float))
+                and isinstance(node[1][2], (int, float))):
+            return True
+    url = str(node[1][0]) if (isinstance(node, list) and len(node) > 1
+                             and isinstance(node[1], list) and node[1]
+                             and isinstance(node[1][0], str)) else ""
+    if re.search(r"\.(mp4|mov|m4v|webm|mkv|avi|3gp)(\?|$)", url, re.I):
+        return True
+    return False
+
+
 def _ambient_is_media(node):
     return (isinstance(node, list) and len(node) >= 2
             and isinstance(node[0], str)
             and isinstance(node[1], list) and len(node[1]) >= 3
             and isinstance(node[1][0], str)
             and "googleusercontent.com" in node[1][0]
-            and isinstance(node[1][1], (int, float))
-            and isinstance(node[1][2], (int, float)))
+            and not _ambient_is_video(node))
 
 
-def _ambient_collect(node, out):
-    if not isinstance(node, list):
-        return
-    if _ambient_is_media(node):
-        out.append(node)
-        return
-    for child in node:
-        if isinstance(child, list):
-            _ambient_collect(child, out)
+def _ambient_collect(node, out, max_nodes=200000):
+    """Iterative (no recursion limit) collect of media nodes."""
+    stack = [node]
+    seen = 0
+    while stack:
+        cur = stack.pop()
+        if not isinstance(cur, list):
+            continue
+        seen += 1
+        if seen > max_nodes:
+            log("ambient: collect node cap %d hit" % max_nodes)
+            break
+        if _ambient_is_media(cur):
+            out.append(cur)
+            continue
+        for child in reversed(cur):
+            if isinstance(child, list):
+                stack.append(child)
 
 
 def _ambient_parse_album(html):
@@ -817,11 +1104,152 @@ def _ambient_fetch_page(url):
     req = urllib.request.Request(url, headers={
         "User-Agent": _AMBIENT_UA, "Accept-Language": "en-US,en;q=0.9"})
     with urllib.request.urlopen(req, timeout=30) as resp:
+        body = resp.read().decode("utf-8", "replace")
+        return body, getattr(resp, "geturl", lambda: url)()
+
+
+def _ambient_find_continuation(text, current=None):
+    clean = text.replace('\\/', '/').replace('\\"', '"')
+    tokens = re.findall(r'"([A-Za-z0-9\-_]{60,})"', clean)
+    valid = [t for t in tokens if not t.startswith("AF1Q")]
+    for tok in reversed(valid):
+        if tok != current:
+            return tok
+    return None
+
+
+def _ambient_batchexecute(album_id, token, auth_key):
+    rpc_url = "https://photos.google.com/_/PhotosUi/data/batchexecute"
+    rpc_args = json.dumps([album_id, token, None, auth_key, None])
+    f_req = json.dumps([[["snAcKc", rpc_args, None, "generic"]]])
+    data = urllib.parse.urlencode({"f.req": f_req}).encode("ascii")
+    req = urllib.request.Request(rpc_url, data=data, headers={
+        "User-Agent": _AMBIENT_UA, "Content-Type": "application/x-www-form-urlencoded"})
+    with urllib.request.urlopen(req, timeout=30) as resp:
         return resp.read().decode("utf-8", "replace")
 
 
 def _ambient_sized_url(base_url):
+    if "drive.google.com" in base_url:
+        # Already a Drive thumbnail endpoint; size is carried in the query.
+        if "sz=" not in base_url:
+            base_url += "&sz=w1920"
+        return base_url
     return base_url.split("=")[0] + "=w1920-h1080"
+
+
+_DRIVE_FILE_RE = re.compile(r"drive\.google\.com/file/d/([A-Za-z0-9_-]{20,})")
+_DRIVE_FOLDER_RE = re.compile(r"folders/([A-Za-z0-9_-]{10,})")
+_DRIVE_ID_RE = re.compile(r"[?&](?:amp;)?id=([A-Za-z0-9_-]{10,})")
+_DRIVE_HREF_RE = re.compile(
+    r"(?:file/d/|open\?id=|uc\?[^\"'\s<>]*?[?&]?(?:amp;)?id=)"
+    r"([A-Za-z0-9_-]{20,})")
+_DRIVE_IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp",
+                     ".heic", ".heif", ".tif", ".tiff", ".avif")
+_DRIVE_NON_IMAGE_EXTS = (".mp4", ".mov", ".m4v", ".avi", ".mkv", ".webm",
+                         ".3gp", ".mpg", ".mpeg", ".ts", ".mp3", ".m4a",
+                         ".aac", ".wav", ".flac", ".ogg", ".opus", ".pdf",
+                         ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
+                         ".txt", ".zip", ".rar", ".7z", ".apk", ".exe")
+_DRIVE_PUBLIC_ERROR = ("Google Drive folder is not public; share it as "
+                       "Anyone with the link")
+
+
+def _ambient_is_drive_link(url):
+    return "drive.google.com" in (url or "")
+
+
+def _drive_is_image_name(name):
+    """True=image ext, False=known non-image ext, None=unknown."""
+    low = str(name or "").strip().lower()
+    if not low:
+        return None
+    base = low.split("?", 1)[0]
+    if base.endswith(_DRIVE_IMAGE_EXTS):
+        return True
+    if base.endswith(_DRIVE_NON_IMAGE_EXTS):
+        return False
+    return None
+
+
+def _drive_entry_name(html, start, end):
+    import html as _html
+    chunk = html[max(0, start - 700):min(len(html), end + 900)]
+    m = re.search(r'flip-entry-title[^>]*>(.*?)</', chunk, re.S | re.I)
+    if not m:
+        m = re.search(r'title="([^"]{1,200})"', chunk, re.I)
+    if not m:
+        m = re.search(r'>([^<>]{1,200}\.[A-Za-z0-9]{2,5})<', chunk)
+    if not m:
+        return ""
+    text = _html.unescape(re.sub(r"<[^>]+>", "", m.group(1)))
+    return " ".join(text.split())[:200]
+
+
+def _ambient_drive_list_images(html):
+    """Parse embeddedfolderview HTML -> [(id, name)] for photo files.
+    Filters by filename extension BEFORE any download; unnamed entries are
+    kept for a pre-download HEAD Content-Type check. No OAuth/cookies."""
+    out = []
+    seen = set()
+    for m in _DRIVE_HREF_RE.finditer(html or ""):
+        iid = m.group(1)
+        if iid in seen:
+            continue
+        name = _drive_entry_name(html, m.start(), m.end())
+        kind = _drive_is_image_name(name)
+        if kind is False:
+            log("ambient: drive skipping non-image %s (%s)" % (name[:60], iid[:12]))
+            continue
+        seen.add(iid)
+        out.append((iid, name))
+    return out
+
+
+def _ambient_drive_pick(file_ids, folder_key, limit=250):
+    """Unbiased deterministic sample (no duplicates). Same folder -> same
+    250 photos across refreshes, so stored items are not re-downloaded."""
+    ids = list(dict.fromkeys(str(x) for x in (file_ids or []) if x))
+    if len(ids) <= limit:
+        return ids
+    rnd = random.Random("castpanel-drive:%s" % (folder_key or ""))
+    return rnd.sample(ids, limit)
+
+
+def _ambient_drive_media(url):
+    """Public Drive folder/file -> synthetic media nodes (no OAuth).
+    Lists the public embeddedfolderview page (all entries), filters to
+    photos before download, and applies the <=250 / random-250 policy."""
+    file_ids = []
+    m = _DRIVE_FILE_RE.search(url)
+    if m:
+        file_ids.append(m.group(1))
+        folder_key = m.group(1)
+    else:
+        fm = _DRIVE_FOLDER_RE.search(url) or _DRIVE_ID_RE.search(url)
+        if not fm:
+            raise ValueError("not a Drive folder link")
+        folder_key = fm.group(1)
+        view = ("https://drive.google.com/embeddedfolderview?id="
+                + folder_key + "#list")
+        html, final = _ambient_fetch_page(view)
+        if ("ServiceLogin" in html or "accounts.google.com/ServiceLogin" in html
+                or "Sign in" in html and "flip-entry" not in html):
+            raise ValueError(_DRIVE_PUBLIC_ERROR)
+        entries = _ambient_drive_list_images(html)
+        if not entries and "flip-entry" in html:
+            raise ValueError("No photo files found in this Drive folder")
+        file_ids = [iid for iid, _name in entries]
+    if not file_ids:
+        raise ValueError(_DRIVE_PUBLIC_ERROR)
+    picked = _ambient_drive_pick(file_ids, folder_key, 250)
+    log("ambient: drive %s listed %d photo candidates, selected %d"
+        % (folder_key[:12], len(set(file_ids)), len(picked)))
+    nodes = []
+    for iid in picked:
+        nodes.append([iid, [
+            "https://drive.google.com/thumbnail?id=" + iid, 0, 0], 0])
+    return nodes
 
 
 def _sanitize_album_dir(title, album_id):
@@ -854,13 +1282,18 @@ def _ambient_load_state():
     STATE.ambient_smart_rotate = bool(data.get("smart_rotate"))
 
 
+AMBIENT_SAVE_LOCK = threading.Lock()
+
+
 def _ambient_save_state():
-    save_json(AMBIENT_INDEX_PATH, {
-        "enabled": STATE.ambient_enabled, "links": STATE.ambient_links,
-        "names": STATE.ambient_names, "active": STATE.ambient_active,
-        "smart_rotate": STATE.ambient_smart_rotate,
-        "albums": STATE.ambient_albums, "last_sync": STATE.ambient_last_sync,
-        "last_error": STATE.ambient_last_error})
+    with AMBIENT_SAVE_LOCK:
+        save_json(AMBIENT_INDEX_PATH, {
+            "enabled": STATE.ambient_enabled, "links": STATE.ambient_links,
+            "names": STATE.ambient_names, "active": STATE.ambient_active,
+            "smart_rotate": STATE.ambient_smart_rotate,
+            "albums": STATE.ambient_albums,
+            "last_sync": STATE.ambient_last_sync,
+            "last_error": STATE.ambient_last_error})
 
 
 def _ambient_backdrop_path(orig_path):
@@ -895,6 +1328,265 @@ def _ambient_photos():
                          "w": it.get("w"), "h": it.get("h")}))
     out.sort(key=lambda x: x[1]["date_ms"] or 0, reverse=True)
     return out
+
+
+def _ambient_album_photos(link):
+    """Small album-scoped list for the phone's manual rotation page."""
+    if link not in STATE.ambient_links:
+        return {"photos": []}
+    album = STATE.ambient_albums.get(link) or {}
+    rows = []
+    for item in album.get("items", []):
+        rel = item.get("file") or ""
+        path = os.path.realpath(os.path.join(AMBIENT_DIR, rel))
+        if (not rel or not path.startswith(os.path.realpath(AMBIENT_DIR)
+                                           + os.sep)
+                or not os.path.isfile(path)):
+            continue
+        rows.append({"id": str(item.get("id") or ""),
+                     "dateMs": item.get("date_ms"),
+                     "width": item.get("w"), "height": item.get("h")})
+    rows.sort(key=lambda row: row.get("dateMs") or 0, reverse=True)
+    return {"photos": rows}
+
+
+def _ambient_rotate_photo(link, photo_id, degrees=90):
+    """Rotate an original by a quarter-turn amount and persist it."""
+    degrees = int(degrees or 90) % 360
+    if degrees not in (90, 180, 270):
+        return {"ok": False, "error": "bad_rotation"}
+    if link not in STATE.ambient_links:
+        return {"ok": False, "error": "photo_not_found"}
+    album = STATE.ambient_albums.get(link) or {}
+    item = next((it for it in album.get("items", [])
+                 if str(it.get("id") or "") == photo_id), None)
+    rel = item.get("file") if item else ""
+    root = os.path.realpath(AMBIENT_DIR)
+    path = os.path.realpath(os.path.join(root, rel or ""))
+    if (not item or not rel or not path.startswith(root + os.sep)
+            or not os.path.isfile(path)):
+        return {"ok": False, "error": "photo_not_found"}
+    tmp = path + ".manual-rotate.tmp.jpg"
+    try:
+        vf = {90: "transpose=1", 180: "transpose=1,transpose=1",
+              270: "transpose=2"}[degrees]
+        if not _ffmpeg("-y", "-i", path, "-vf", vf, "-q:v",
+                       "3", "-frames:v", "1", tmp):
+            return {"ok": False, "error": "rotate_failed"}
+        os.replace(tmp, path)
+        try:
+            os.unlink(path + ".thumb.jpg")
+        except OSError:
+            pass
+        dims = _img_dims(path)
+        if dims:
+            item["w"], item["h"] = dims
+        item["rot_checked"] = True
+        try:
+            os.unlink(_ambient_backdrop_path(path))
+        except OSError:
+            pass
+        _ambient_save_state()
+        if STATE.screen == "ambient" and not STATE.casting \
+                and not STATE.link_active:
+            to_idle("ambient photo rotated")
+        return {"ok": True}
+    except Exception as exc:
+        log("ambient: manual rotate failed:", exc)
+        return {"ok": False, "error": "rotate_failed"}
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def _ambient_delete_photo(link, photo_id):
+    """Delete one indexed photo (original, thumbnail, backdrop) and forget it."""
+    if link not in STATE.ambient_links:
+        return {"ok": False, "error": "photo_not_found"}
+    album = STATE.ambient_albums.get(link) or {}
+    item = next((it for it in album.get("items", [])
+                 if str(it.get("id") or "") == photo_id), None)
+    rel = item.get("file") if item else ""
+    root = os.path.realpath(AMBIENT_DIR)
+    path = os.path.realpath(os.path.join(root, rel or ""))
+    if (not item or not rel or not path.startswith(root + os.sep)
+            or not os.path.isfile(path)):
+        return {"ok": False, "error": "photo_not_found"}
+    for extra in ("", ".thumb.jpg"):
+        try:
+            os.unlink(path + extra)
+        except OSError:
+            pass
+    try:
+        os.unlink(_ambient_backdrop_path(path))
+    except OSError:
+        pass
+    album["items"] = [it for it in album.get("items", [])
+                      if str(it.get("id") or "") != photo_id]
+    _ambient_save_state()
+    if STATE.screen == "ambient" and not STATE.casting and not STATE.link_active:
+        to_idle("ambient photo deleted")
+    return {"ok": True}
+
+
+def _ambient_delete_photos(link, ids):
+    """Batch delete Pi-local copies for one album (never Google originals).
+    Validates every path stays under AMBIENT_DIR (realpath + prefix) and
+    removes original + .bg.jpg + .thumb.jpg + temp parts + index entries."""
+    link = str(link or "")
+    if link not in STATE.ambient_links:
+        return {"ok": False, "error": "unknown_album", "deleted": 0,
+                "failed": list(ids or [])}
+    if not isinstance(ids, (list, tuple)):
+        ids = [ids]
+    ids = [str(x) for x in ids if str(x or "").strip()]
+    ids = list(dict.fromkeys(ids))
+    if not ids:
+        return {"ok": False, "error": "no_ids", "deleted": 0, "failed": []}
+    album = STATE.ambient_albums.get(link) or {}
+    root = os.path.realpath(AMBIENT_DIR)
+    deleted = []
+    failed = []
+    remaining = list(album.get("items", []))
+    for photo_id in ids:
+        item = next((it for it in remaining
+                     if str(it.get("id") or "") == photo_id), None)
+        if item is None:
+            failed.append(photo_id)
+            continue
+        rel = item.get("file") or ""
+        path = os.path.realpath(os.path.join(root, rel or ""))
+        if (not rel or not path.startswith(root + os.sep)
+                or not os.path.isfile(path)):
+            failed.append(photo_id)
+            continue
+        targets = [path, _ambient_backdrop_path(path),
+                   path + ".thumb.jpg", path + ".part",
+                   path + ".bg.jpg.tmp.jpg"]
+        for target in targets:
+            try:
+                if os.path.isfile(target) and os.path.realpath(target).startswith(
+                        root + os.sep):
+                    os.unlink(target)
+            except OSError:
+                pass
+        remaining = [it for it in remaining
+                     if str(it.get("id") or "") != photo_id]
+        deleted.append(photo_id)
+    album["items"] = remaining
+    STATE.ambient_albums[link] = album
+    try:
+        _ambient_save_state()
+    except Exception as exc:
+        log("ambient delete: save failed: %s" % exc)
+    if (deleted and STATE.screen == "ambient" and not STATE.casting
+            and not STATE.link_active):
+        to_idle("ambient photos deleted")
+    log("ambient delete: %d removed, %d failed (%s)"
+        % (len(deleted), len(failed), link[:60]))
+    return {"ok": len(deleted) > 0 or not failed, "deleted": len(deleted),
+            "failed": failed, "deletedIds": deleted}
+
+
+def _ambient_photo_thumbnail(link, photo_id):
+    if link not in STATE.ambient_links:
+        return None
+    album = STATE.ambient_albums.get(link) or {}
+    item = next((it for it in album.get("items", [])
+                 if str(it.get("id") or "") == photo_id), None)
+    rel = item.get("file") if item else ""
+    root = os.path.realpath(AMBIENT_DIR)
+    path = os.path.realpath(os.path.join(root, rel or ""))
+    if (not item or not rel or not path.startswith(root + os.sep)
+            or not os.path.isfile(path)):
+        return None
+    # Reuse the existing slideshow derivative to avoid scaling 5K originals
+    # for each grid tile on the Pi 3.
+    source = _ambient_backdrop_path(path)
+    if not os.path.isfile(source):
+        source = path
+    thumb = path + ".thumb.jpg"
+    if not os.path.isfile(thumb) and not _ffmpeg(
+            "-y", "-i", source, "-vf", "scale=480:-2", "-threads", "1", "-q:v", "7",
+            "-frames:v", "1", thumb):
+        return None
+    try:
+        with open(thumb, "rb") as fh:
+            return fh.read()
+    except OSError:
+        return None
+
+
+def _ambient_photo_bytes(link, photo_id):
+    if link not in STATE.ambient_links:
+        return None
+    album = STATE.ambient_albums.get(link) or {}
+    item = next((it for it in album.get("items", [])
+                 if str(it.get("id") or "") == photo_id), None)
+    rel = item.get("file") if item else ""
+    root = os.path.realpath(AMBIENT_DIR)
+    path = os.path.realpath(os.path.join(root, rel or ""))
+    if (not item or not rel or not path.startswith(root + os.sep)
+            or not os.path.isfile(path)):
+        return None
+    try:
+        with open(path, "rb") as fh:
+            return fh.read(25 * 1024 * 1024 + 1)
+    except OSError:
+        return None
+
+
+def _ambient_photo_path(link, photo_id):
+    if link not in STATE.ambient_links:
+        return None
+    album = STATE.ambient_albums.get(link) or {}
+    item = next((it for it in album.get("items", [])
+                 if str(it.get("id") or "") == photo_id), None)
+    rel = item.get("file") if item else ""
+    root = os.path.realpath(AMBIENT_DIR)
+    path = os.path.realpath(os.path.join(root, rel or ""))
+    return path if item and rel and path.startswith(root + os.sep) \
+        and os.path.isfile(path) else None
+
+
+def _ambient_show_photo(link, photo_id, duration):
+    path = _ambient_photo_path(link, photo_id)
+    if not path:
+        return False, "photo_not_found"
+    if STATE.casting or STATE.link_active:
+        return False, "tv_busy"
+    duration = max(5, min(300, int(duration or 30)))
+    with MPV_TRANSITION_LOCK:
+        # A cast may have started after the first busy check. Recheck while
+        # holding the same lock used by playback transitions.
+        if STATE.casting or STATE.link_active:
+            return False, "tv_busy"
+        _mpv_cmd("set_property", "pause", False)
+        _mpv_cmd("set_property", "speed", 1)
+        _mpv_cmd("set_property", "loop-file", "inf")
+        _mpv_cmd("set_property", "hwdec", "no")
+        _mpv_cmd("set_property", "sid", "no")
+        if not mpv_loadfile(path):
+            return False, "display_failed"
+        STATE.ambient_temp_photo_token += 1
+        token = STATE.ambient_temp_photo_token
+        STATE.screen = "ambient_photo"
+        STATE.phase = PHASE_AMBIENT_ACTIVE
+
+    def restore():
+        time.sleep(duration)
+        if (STATE.ambient_temp_photo_token == token
+                and STATE.screen == "ambient_photo"
+                and not STATE.casting and not STATE.link_active):
+            to_idle("temporary photo finished")
+
+    threading.Thread(target=restore, daemon=True,
+                     name="ambient-photo-expiry").start()
+    log("ambient temporary photo shown for %ds: %s" %
+        (duration, os.path.basename(path)))
+    return True, ""
 
 
 def _img_dims(path):
@@ -1123,21 +1815,63 @@ def _ambient_play_photos():
     return photos
 
 
-def _ambient_download(url, dest):
-    req = urllib.request.Request(url, headers={"User-Agent": _AMBIENT_UA})
+def _ambient_download(url, dest, tries=3):
+    """Stream one photo to disk with bounded RAM, retries/backoff, .part
+    cleanup and a pre-write free-space guard."""
     tmp = dest + ".part"
-    total = 0
-    with urllib.request.urlopen(req, timeout=60) as resp, open(tmp, "wb") as fh:
-        while True:
-            chunk = resp.read(65536)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > 25 * 1024 * 1024:
-                raise ValueError("photo exceeds 25 MB")
-            fh.write(chunk)
-    os.replace(tmp, dest)
-    return total
+    last = None
+    for attempt in range(max(1, int(tries or 1))):
+        total = 0
+        try:
+            free = shutil.disk_usage(os.path.dirname(dest) or ".").free
+            if free < 32 * 1024 * 1024:
+                raise OSError("low_disk_space")
+            req = urllib.request.Request(url, headers={"User-Agent": _AMBIENT_UA})
+            with urllib.request.urlopen(req, timeout=30) as resp, \
+                    open(tmp, "wb") as fh:
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                if ctype and (ctype.startswith("video/")
+                              or ctype.startswith("audio/")
+                              or ctype.startswith("text/html")):
+                    raise ValueError("not_an_image:%s" % ctype[:40])
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > 25 * 1024 * 1024:
+                        raise ValueError("photo_exceeds_25MB")
+                    fh.write(chunk)
+            os.replace(tmp, dest)
+            return total
+        except Exception as exc:
+            last = exc
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            if attempt + 1 < max(1, int(tries or 1)):
+                time.sleep(min(4.0, 0.8 * (attempt + 1)))
+    raise last if last is not None else OSError("download_failed")
+
+
+def _ambient_cleanup_parts():
+    """Remove stale interrupted .part/.tmp files older than 10 minutes."""
+    cutoff = time.time() - 600
+    try:
+        for root, _dirs, files in os.walk(AMBIENT_DIR):
+            for name in files:
+                if not (name.endswith(".part") or ".tmp." in name
+                        or name.endswith(".tmp")):
+                    continue
+                path = os.path.join(root, name)
+                try:
+                    if os.path.getmtime(path) < cutoff:
+                        os.unlink(path)
+                except OSError:
+                    pass
+    except OSError:
+        pass
 
 
 def _ambient_prune():
@@ -1167,22 +1901,31 @@ def _ambient_prune():
 
 
 def _ambient_refresh_inner():
+    _ambient_cleanup_parts()
     candidates = []  # (date_ms, link, album_dir, node)
     for link in list(STATE.ambient_links):
         alb = STATE.ambient_albums.setdefault(link, {"items": []})
+        is_drive = _ambient_is_drive_link(link)
         try:
-            html = _ambient_fetch_page(link)
-            title, album_id, media = _ambient_parse_album(html)
+            if is_drive:
+                media = _ambient_drive_media(link)
+                title, album_id, final_url, html = "", "drive", link, ""
+            else:
+                html, final_url = _ambient_fetch_page(link)
+                title, album_id, media = _ambient_parse_album(html)
         except urllib.error.HTTPError as exc:
             alb["error"] = AMBIENT_LINK_ERROR
+            alb["error_at"] = time.time()
             log("ambient: %s -> HTTP %s (%s)" % (link[:60], exc.code, AMBIENT_LINK_ERROR))
             continue
         except Exception as exc:
             alb["error"] = str(exc)[:160]
+            alb["error_at"] = time.time()
             log("ambient: fetch %s failed: %s" % (link[:60], exc))
             continue
         if not media:
             alb["error"] = AMBIENT_LINK_ERROR
+            alb["error_at"] = time.time()
             log("ambient: %s parsed 0 photos (%s)" % (link[:60], AMBIENT_LINK_ERROR))
             continue
         if title:
@@ -1192,6 +1935,68 @@ def _ambient_refresh_inner():
         if album_id:
             alb["album_id"] = album_id
         alb["error"] = None
+        alb["error_at"] = 0
+        if is_drive:
+            alb["photos_on_page"] = len(media)
+            alb["skipped"] = 0
+        # Explicit metadata filter: drop videos/non-photos before download.
+        if not is_drive:
+            filtered = []
+            skipped = 0
+            for node in media:
+                if _ambient_is_video(node):
+                    skipped += 1
+                    log("ambient: skipping video %s" % str(node[0])[:24])
+                    continue
+                filtered.append(node)
+            media = filtered
+            alb["photos_on_page"] = len(media)
+            alb["skipped"] = skipped
+            if not media:
+                alb["error"] = AMBIENT_LINK_ERROR
+                alb["error_at"] = time.time()
+                log("ambient: %s had no photos after video filter" % link[:60])
+                continue
+        # Follow Google Photos batchexecute pagination so large albums
+        # (beyond the ~100-300 photos in the first embedded chunk) are
+        # fully indexed. Best-effort: any failure keeps page-1 results.
+        parsed_url = urllib.parse.urlparse(final_url)
+        path_parts = parsed_url.path.split("/")
+        if (not album_id and len(path_parts) > 2
+                and path_parts[1] == "share"):
+            album_id = path_parts[2]
+        auth_key = (urllib.parse.parse_qs(parsed_url.query).get("key") or [""])[0]
+        all_media = list(media)
+        seen_ids = {str(n[0]) for n in all_media}
+        token = None if is_drive else _ambient_find_continuation(html, None)
+        if album_id and token:
+            while token:
+                try:
+                    resp_text = _ambient_batchexecute(album_id, token, auth_key)
+                except Exception as exc:
+                    log("ambient: pagination %s failed: %s" % (link[:60], exc))
+                    break
+                new_nodes = []
+                try:
+                    data = json.loads(resp_text.lstrip(")]}'\n "))
+                except ValueError:
+                    data = None
+                if isinstance(data, (list, dict)):
+                    _ambient_collect(data, new_nodes)
+                added = 0
+                for node in new_nodes:
+                    if not _ambient_is_media(node):
+                        continue
+                    if str(node[0]) in seen_ids:
+                        continue
+                    seen_ids.add(str(node[0]))
+                    all_media.append(node)
+                    added += 1
+                new_token = _ambient_find_continuation(resp_text, token)
+                if (not new_token or new_token == token or added == 0):
+                    break
+                token = new_token
+        media = all_media
         alb["fetched"] = time.time()
         alb["total_on_page"] = len(media)
         album_dir = _sanitize_album_dir(alb.get("title"), album_id)
@@ -1208,31 +2013,79 @@ def _ambient_refresh_inner():
                     known[iid]["w"], known[iid]["h"] = node[1][1], node[1][2]
                 continue
             candidates.append((int(ts) if ts else 0, link, album_dir, node))
-        log("ambient: %s (%r) %d photos on page 1"
+        log("ambient: %s (%r) %d photos indexed"
             % (link[:60], alb.get("title"), len(media)))
-    # Newest first so the 300-photo cap keeps the most recent shots.
-    # Page 1 only (batchexecute pagination not followed; the embedded
-    # first chunk is what the share page itself ships).
+    # Newest first so the storage cap keeps the most recent shots.
     candidates.sort(key=lambda c: c[0], reverse=True)
     STATE.ambient_progress = {"done": 0, "total": len(candidates)}
     have = _ambient_photos()
     have_bytes = sum(os.path.getsize(p) for p, _ in have)
     have_count = len(have)
+    saved_since = 0
     for _ts, link, album_dir, node in candidates:
+        STATE.ambient_progress["done"] += 1
         if have_count >= AMBIENT_MAX_PHOTOS or have_bytes >= AMBIENT_MAX_BYTES:
             log("ambient: storage cap reached (%d photos, %d bytes); "
-                "%d more items on page(s) not downloaded yet"
+                "%d more indexed later"
                 % (have_count, have_bytes,
                    STATE.ambient_progress["total"] - STATE.ambient_progress["done"]))
             break
+        try:
+            if shutil.disk_usage(AMBIENT_DIR).free < 64 * 1024 * 1024:
+                log("ambient: low disk space; stopping downloads")
+                break
+        except OSError:
+            pass
         iid = str(node[0])
         rel = "%s/%s.jpg" % (album_dir, iid)
         dest = os.path.join(AMBIENT_DIR, rel)
+        url = _ambient_sized_url(node[1][0])
+        if _ambient_is_video(node):
+            log("ambient: skipping video %s before download" % iid[:24])
+            continue
+        n = 0
+        reused = False
+        if os.path.isfile(dest) and os.path.getsize(dest) > 0:
+            # Interrupted earlier refresh already fetched this photo.
+            reused = True
+            n = os.path.getsize(dest)
+        if not reused:
+            # Photo-only guard: never store non-image content (videos, docs).
+            try:
+                req = urllib.request.Request(url, method="HEAD",
+                                           headers={"User-Agent": _AMBIENT_UA})
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    ctype = (resp.headers.get("Content-Type") or "").lower()
+                if ctype and not ctype.startswith("image/"):
+                    log("ambient: skipping non-image %s (%s)" % (iid, ctype))
+                    continue
+            except Exception:
+                pass
+            try:
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                n = _ambient_download(url, dest)
+            except Exception as exc:
+                log("ambient: download %s failed: %s" % (iid, exc))
+                time.sleep(0.05)
+                continue
+        # Reject anything that is not a real still image (video posters,
+        # animated content, documents). JPEG/PNG/GIF/WebP magic bytes only.
         try:
-            os.makedirs(os.path.dirname(dest), exist_ok=True)
-            n = _ambient_download(_ambient_sized_url(node[1][0]), dest)
-        except Exception as exc:
-            log("ambient: download %s failed: %s" % (iid, exc))
+            with open(dest, "rb") as fh:
+                head = fh.read(12)
+            is_img = (head[:2] == bytes([0xFF, 0xD8])
+                      or head[:8] == bytes([0x89,0x50,0x4E,0x47,0x0D,0x0A,0x1A,0x0A])
+                      or head[:6] in (b"GIF87a", b"GIF89a")
+                      or (head[:4] == b"RIFF" and head[8:12] == b"WEBP"))
+            if not is_img:
+                try:
+                    os.unlink(dest)
+                except OSError:
+                    pass
+                log("ambient: skipping non-image bytes %s" % iid[:24])
+                continue
+        except Exception:
+            time.sleep(0.05)
             continue
         ts = node[2] if len(node) > 2 and isinstance(node[2], (int, float)) else None
         nw = node[1][1] if isinstance(node[1], list) and len(node[1]) > 2 else None
@@ -1248,13 +2101,28 @@ def _ambient_refresh_inner():
         STATE.ambient_albums[link].setdefault("items", []).append(_item)
         have_count += 1
         have_bytes += n
-        STATE.ambient_progress["done"] += 1
+        saved_since += 1
+        if saved_since >= 10:
+            saved_since = 0
+            try:
+                _ambient_save_state()
+            except Exception:
+                pass
+        # Yield to playback/control threads between photo processing.
+        time.sleep(0.02)
     _ambient_prune()
     STATE.ambient_last_sync = time.time()
     STATE.ambient_last_error = None
+    STATE.ambient_last_fail = None
     photos = _ambient_photos()
-    log("ambient refresh done: %d photos, %d bytes"
-        % (len(photos), sum(os.path.getsize(p) for p, _ in photos)))
+    try:
+        free_mb = shutil.disk_usage(AMBIENT_DIR).free // (1024 * 1024)
+    except OSError:
+        free_mb = -1
+    log("ambient refresh done: %d photos, %d bytes, disk free %d MB "
+        "(caps %d photos / %d MB)"
+        % (len(photos), sum(os.path.getsize(p) for p, _ in photos), free_mb,
+           AMBIENT_MAX_PHOTOS, AMBIENT_MAX_BYTES // (1024 * 1024)))
 
 
 def _ambient_refresh(reason):
@@ -1265,6 +2133,9 @@ def _ambient_refresh(reason):
         log("ambient refresh start (%s): %d link(s)"
             % (reason, len(STATE.ambient_links)))
         _ambient_refresh_inner()
+    except MemoryError:
+        STATE.ambient_last_error = "low_memory"
+        log("ambient refresh failed: low memory")
     except Exception as exc:
         STATE.ambient_last_error = str(exc)[:200]
         log("ambient refresh failed:", exc)
@@ -1274,7 +2145,8 @@ def _ambient_refresh(reason):
             _ambient_save_state()
         except Exception:
             pass
-        if STATE.screen == "ambient":
+        if (STATE.screen == "ambient" and not STATE.casting
+                and not STATE.link_active):
             to_idle("ambient refreshed (%s)" % reason)
 
 
@@ -1286,56 +2158,82 @@ def _ambient_kick(reason):
     return True
 
 
+def _ass_rect(x, y, w, h, alpha_hex, color="000000"):
+    """ASS drawing rectangle (top-left anchored)."""
+    return (
+        "{\\an7\\pos(%d,%d)\\p1\\1c&H%s&\\1a&H%s&\\bord0\\shad0}"
+        "m 0 0 l %d 0 l %d %d l 0 %d{\\p0}"
+        % (x, y, color, alpha_hex, w, w, h, h)
+    )
+
+
 def render_ambient_ass(path, state, meta=None, index=None, total=None,
                        weather=None):
-    """Structured slideshow overlay (BitChord-clean): IP +
-    pairing-code chip top-right (always visible, so a new phone can
-    pair without leaving the slideshow), per-photo date + album +
-    counter bottom-left, local weather bottom-right. Re-rendered by
-    the OSD loop whenever any element changes."""
+    """1920x1080 slideshow overlay: brand mark top-left, pairing-code
+    chip top-right (always visible so a new phone can pair), photo
+    date/album/counter bottom-left, weather bottom-right when known.
+    Rewritten atomically by the OSD loop only when a displayed value
+    changes."""
     def esc(s):
         return (str(s).replace("\\", " ").replace("{", "")
                 .replace("}", "").replace("\n", " "))
 
     events = []
+    # Top-left wordmark.
+    events.append(
+        "Dialogue: 0,0:00:00.00,9:59:59.00,Brand,,0,0,0,,"
+        "{\\pos(84,46)\\an7\\fs24\\b1\\fsp3\\1c&HFFFFFF&}CASTPANEL")
+    # Top-right pairing block (no box background): Pi IP above the
+    # pairing label, then the code, right-aligned.
+    events.append(
+        "Dialogue: 0,0:00:00.00,9:59:59.00,Chip,,0,0,0,,"
+        "{\\an9\\pos(1872,36)\\fs16\\1c&HBBBBBB&}%s" % esc(primary_ip()))
+    events.append(
+        "Dialogue: 0,0:00:00.00,9:59:59.00,Chip,,0,0,0,,"
+        "{\\an9\\pos(1872,66)\\fs15\\fsp2\\1c&HD8B49F&}PAIR WITH PHONE")
     digits = " ".join(list(str(state.pair_code)))
     events.append(
-        "Dialogue: 0,0:00:00.00,9:59:59.00,Code,,0,0,0,,"
-        "{\\pos(1248,24)\\an9\\fs13\\1c&HD8B49F&}%s · PAIRING CODE\\N"
-        "{\\fs26\\1c&HFFFFFF&}%s" % (esc(primary_ip()), esc(digits)))
-    if meta:
-        date = ""
-        if meta.get("date_ms"):
-            date = datetime.datetime.fromtimestamp(
-                meta["date_ms"] / 1000.0).strftime("%d %b %Y")
-        album = esc(meta.get("album") or "")
-        counter = ("%d / %d" % (index, total)) if index and total else ""
-        sub = " \u00b7 ".join(x for x in (album, counter) if x)
-        text = ""
-        if date:
-            text += "{\\fs30\\1c&HFFFFFF&}%s" % esc(date)
-        if sub:
-            if text:
-                text += "\\N"
-            text += "{\\fs20\\1c&HBBBBBB&}%s" % sub
-        if text:
-            events.append(
-                "Dialogue: 0,0:00:00.00,9:59:59.00,Info,,0,0,0,,{\\pos(48,628)\\an7}" + text)
+        "Dialogue: 0,0:00:00.00,9:59:59.00,Chip,,0,0,0,,"
+        "{\\an9\\pos(1872,92)\\fs34\\b1\\fsp1\\1c&HFFFFFF&}%s" % esc(digits))
+    # Bottom-left photo info.
+    date = ""
+    if meta and meta.get("date_ms"):
+        date = datetime.datetime.fromtimestamp(
+            meta["date_ms"] / 1000.0).strftime("%d %b %Y")
+    album = esc((meta or {}).get("album") or "")
+    counter = ("%d / %d" % (index, total)) if index and total else ""
+    sub = " \u00b7 ".join(x for x in (album, counter) if x)
+    if date:
+        events.append(
+            "Dialogue: 0,0:00:00.00,9:59:59.00,Info,,0,0,0,,"
+            "{\\pos(84,936)\\an7\\fs42\\b1\\1c&HFFFFFF&}%s" % esc(date))
+    if sub:
+        events.append(
+            "Dialogue: 0,0:00:00.00,9:59:59.00,Info,,0,0,0,,"
+            "{\\pos(84,996)\\an7\\fs26\\1c&HE4E9F2&\\fsp1}%s" % sub)
+    # Bottom-right corner: weather only (no local-time fallback).
     if weather:
         events.append(
             "Dialogue: 0,0:00:00.00,9:59:59.00,Temp,,0,0,0,,"
-            "{\\pos(1232,668)\\an9}%s" % esc(weather))
+            "{\\pos(1836,948)\\an9\\fs18\\fsp2\\1c&HD8B49F&}WEATHER")
+        events.append(
+            "Dialogue: 0,0:00:00.00,9:59:59.00,Temp,,0,0,0,,"
+            "{\\pos(1836,980)\\an9\\fs32\\b1\\1c&HFFFFFF&}%s" % esc(weather))
     content = """[Script Info]
 ScriptType: v4.00+
-PlayResX: 1280
-PlayResY: 720
+PlayResX: 1920
+PlayResY: 1080
 ScaledBorderAndShadow: yes
+WrapStyle: 2
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: Code,DejaVu Sans,26,&H00FFFFFF,&H000000FF,&HAA000000,&H64000000,-1,0,0,0,100,100,0,0,1,2,2,9,36,36,20,1
-Style: Info,DejaVu Sans,30,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,-1,0,0,0,100,100,0,0,1,2,0,1,36,36,30,1
-Style: Temp,DejaVu Sans,20,&H00AAAAAA,&H000000FF,&H00000000,&H64000000,0,0,0,0,100,100,0,0,1,1,0,3,36,36,34,1
+Style: Info,DejaVu Sans,42,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,-1,0,0,0,100,100,0,0,1,0,0,7,36,36,30,1
+Style: Temp,DejaVu Sans,32,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,-1,0,0,0,100,100,0,0,1,0,0,3,36,36,34,1
+Style: Brand,DejaVu Sans,24,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,-1,0,0,0,100,100,0,0,1,0,0,7,36,36,30,1
+Style: Chip,DejaVu Sans,18,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,-1,0,0,0,100,100,0,0,1,2,2,9,36,36,30,1
+Style: Scrim,DejaVu Sans,20,&H00000000,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -1356,25 +2254,29 @@ def _ambient_props_off():
     _mpv_cmd("set_property", "osd-duration", 5000)
     _mpv_cmd("set_property", "vf", [])
     _mpv_cmd("set_property", "osd-msg1", "")
+    _mpv_cmd("set_property", "video-zoom", 0)
 
 
 def _ambient_try_playlist():
     """WH026 idle: load the downloaded photos as an mpv image
     playlist (8 s each, looped). Runs under MPV_TRANSITION_LOCK
-    from to_idle; False -> caller falls back to the pairing card."""
-    if not STATE.ambient_enabled:
+    from to_idle; False -> caller falls back to the pairing card.
+    Verifies the real playlist count before declaring success."""
+    if not STATE.ambient_enabled or STATE.casting or STATE.link_active:
+        STATE.ambient_order = None
         return False
     photos = _ambient_play_photos()
     if not photos:
+        STATE.ambient_order = None
         return False
-    # 2+ albums selected (or all-mixed): shuffle the play order.
-    # One album selected: keep album order. The shuffled order is
-    # cached so the OSD counter matches the mpv playlist.
+    STATE.phase = PHASE_AMBIENT_STARTING
+    # Shuffle the play order on every start (even with one album), so
+    # each restart or slide-show restart gives a different sequence.
+    # The shuffled order is cached so the OSD counter matches mpv.
     import random as _random
-    _n_alb = len(STATE.ambient_active) or len(STATE.ambient_links)
-    if _n_alb > 1 and len(photos) > 1:
+    if len(photos) > 1:
         photos = photos[:]
-        _random.shuffle(photos)
+        _random.SystemRandom().shuffle(photos)
     STATE.ambient_order = [p for p, _m in photos]
     _mpv_cmd("set_property", "pause", False)
     _mpv_cmd("set_property", "speed", 1)
@@ -1391,10 +2293,9 @@ def _ambient_try_playlist():
     _mpv_cmd("set_property", "cache-pause", "no")
     _mpv_cmd("set_property", "cache-pause-initial", "no")
     _pin_mirror_profile("16MiB", "16MiB")
-    # Smooth blend transition: fade out/in around each 8s boundary
-    # (no hard cut/flash). Removed again in _ambient_props_off.
-    _mpv_cmd("vf", "set",
-             "fade=t=in:st=0:d=0.8,fade=t=out:st=7.2:d=0.8")
+    # Still images render one frame at t=0, so time-based fade filters
+    # hold alpha 0 and show black. Clear any leftover vf instead.
+    _mpv_cmd("set_property", "vf", [])
     first = photos[0][0]
     # Field (2026-12-16): right after the set_property burst the IPC
     # socket intermittently backpressures (EAGAIN on send) and the
@@ -1409,27 +2310,54 @@ def _ambient_try_playlist():
         time.sleep(0.4)
     if not loaded:
         log("ambient: loadfile did not take (path=%r)" % _mpv_get("path"))
+        STATE.ambient_order = None
+        STATE.phase = PHASE_RECOVERING
         return False
-    # Same backpressure can eat appends: top up until the playlist
-    # holds every photo (bounded).
-    for _attempt in range(4):
+    # Same backpressure can eat appends: top up until mpv confirms every
+    # photo is in the playlist. Do not trust sends alone (field: 170/254).
+    count = 0
+    for _attempt in range(10):
         count = _mpv_get("playlist-count") or 0
         if count >= len(photos):
             break
         for path, _meta in photos[count:]:
             _mpv_cmd("loadfile", path, "append")
-        time.sleep(0.3)
+        time.sleep(0.25)
+    if count < len(photos):
+        # One clean rebuild: drops any partial/duplicate playlist state.
+        log("ambient: playlist incomplete %d/%d; rebuilding"
+            % (count, len(photos)))
+        if mpv_loadfile(first):
+            time.sleep(0.4)
+            for path, _meta in photos[1:]:
+                _mpv_cmd("loadfile", path, "append")
+            time.sleep(0.5)
+        count = _mpv_get("playlist-count") or 0
+    if count < len(photos):
+        log("ambient: playlist verification failed %d/%d"
+            % (count, len(photos)))
+        STATE.ambient_order = None
+        STATE.phase = PHASE_RECOVERING
+        return False
+    # Desired state may have changed while IPC was loading (toggle OFF or
+    # RTSP PLAY started). The lock owner reconciles; do not report success.
+    if not STATE.ambient_enabled or STATE.casting or STATE.link_active:
+        STATE.ambient_order = None
+        STATE.phase = PHASE_RECOVERING
+        return False
     try:
         _mpv_cmd("set_property", "osd-msg1", "")
-        render_ambient_ass(AMBIENT_ASS_PATH, STATE)
+        render_ambient_ass(AMBIENT_ASS_PATH, STATE,
+                           weather=_ambient_weather())
         _mpv_cmd("sub-add", AMBIENT_ASS_PATH, "select")
     except Exception as exc:
         log("ambient: ASS overlay failed:", exc)
     _watch_lua_end()
     _stats_cmd(False)
     STATE.screen = "ambient"
-    log("ambient playlist: %d photos, 8s each, loop-playlist=inf"
-        % len(photos))
+    STATE.phase = PHASE_AMBIENT_ACTIVE
+    log("ambient playlist: %d photos (verified %d), 8s each, loop-playlist=inf"
+        % (len(photos), count))
     return True
 
 
@@ -1443,22 +2371,26 @@ def _ambient_meta_for_path(path):
 def _ambient_weather():
     """Local temperature from wttr.in for AMBIENT_WEATHER_CITY,
     refreshed hourly and cached on STATE. Returns e.g.
-    '28\u00b0C \u00b7 Nerul', the last good value, or None."""
+    '28\u00b0C \u00b7 Nerul', the last good value, or None.
+    Failed lookups back off for 10 min so an offline Pi never blocks
+    the 0.5 s overlay loop on a 5 s timeout."""
     now = time.time()
     if STATE.weather_text and now - STATE.weather_at < 3600:
         return STATE.weather_text
+    if STATE.weather_fail_at and now - STATE.weather_fail_at < 60:
+        return STATE.weather_text
     try:
-        import urllib.request as _ur
         url = "https://wttr.in/" + AMBIENT_WEATHER_CITY + "?format=j1"
-        req = _ur.Request(url, headers={"User-Agent": "curl/8"})
-        with _ur.urlopen(req, timeout=5) as resp:
+        req = urllib.request.Request(url, headers={"User-Agent": "curl/8"})
+        with urllib.request.urlopen(req, timeout=5) as resp:
             payload = json.loads(resp.read().decode("utf-8", "replace"))
         temp = payload["current_condition"][0]["temp_C"]
         STATE.weather_text = "%s\u00b0C \u00b7 %s" % (
             int(temp), AMBIENT_WEATHER_CITY)
         STATE.weather_at = now
+        STATE.weather_fail_at = 0.0
     except Exception:
-        pass
+        STATE.weather_fail_at = now
     return STATE.weather_text
 
 
@@ -1474,6 +2406,13 @@ def _ambient_osd_loop():
             if STATE.screen != "ambient":
                 last_key = None
                 STATE.ambient_order = None
+                # Recover automatically when ambient is desired, photos exist,
+                # and no playback owns the TV. Bounded retry; no flicker.
+                if (STATE.ambient_enabled and STATE.screen == "idle"
+                        and not STATE.casting and not STATE.link_active
+                        and time.monotonic() - getattr(STATE, "ambient_retry_at", 0.0)
+                        >= AMBIENT_RETRY_SECONDS):
+                    _ambient_retry_if_idle()
                 continue
             path = _mpv_get("path")
             meta = _ambient_meta_for_path(path) if path else {}
@@ -1640,12 +2579,32 @@ def _ambient_status():
     for link in STATE.ambient_links:
         alb = STATE.ambient_albums.get(link) or {}
         count = sum(1 for _p, m in photos if m["link"] == link)
+        err = alb.get("error")
+        # Stale per-link error: a newer successful refresh cleared it and
+        # fetched the album since the failure.
+        fetched = float(alb.get("fetched") or 0)
+        err_at = float(alb.get("error_at") or 0)
+        if err and err_at and fetched > err_at:
+            err = None
         links.append({"url": link, "title": alb.get("title"),
                       "name": STATE.ambient_names.get(link),
                       "active": link in STATE.ambient_active,
                       "count": count,
                       "totalOnPage": alb.get("total_on_page"),
-                      "error": alb.get("error")})
+                      "photos": alb.get("photos_on_page"),
+                      "skipped": alb.get("skipped"),
+                      "source": "drive" if _ambient_is_drive_link(link)
+                      else "google_photos",
+                      "error": err})
+    last_fail = STATE.ambient_last_fail
+    if (last_fail and STATE.ambient_last_sync
+            and float(STATE.ambient_last_sync) >= float(last_fail)):
+        last_fail = None
+        STATE.ambient_last_fail = None
+    last_error = STATE.ambient_last_error
+    if (last_error and STATE.ambient_last_sync and not STATE.ambient_refreshing
+            and last_error in ("low_memory",)):
+        last_error = None
     return {
         "enabled": STATE.ambient_enabled,
         "active": STATE.ambient_active,
@@ -1653,16 +2612,22 @@ def _ambient_status():
         "links": links,
         "photos": len(photos),
         "bytes": sum(os.path.getsize(p) for p, _ in photos),
+        "maxPhotos": AMBIENT_MAX_PHOTOS,
+        "maxBytes": AMBIENT_MAX_BYTES,
         "lastSync": STATE.ambient_last_sync,
-        "lastError": STATE.ambient_last_error,
+        "lastError": last_error,
         "refreshing": STATE.ambient_refreshing,
         "progress": STATE.ambient_progress,
+        "phase": STATE.phase,
+        "screen": STATE.screen,
+        "lastFail": last_fail,
         "dir": AMBIENT_DIR,
     }
 
 
 def to_connecting(reason):
     with MPV_TRANSITION_LOCK:
+        STATE.phase = PHASE_PLAYBACK_STARTING
         _ambient_props_off()
         _mpv_cmd("set_property", "pause", False)
         _mpv_cmd("set_property", "speed", 1)
@@ -1681,6 +2646,7 @@ def to_live_video():
     """First muxer bytes -> live.ts. The connecting->live gap is the
     demuxer probe on PAT/PMT+first PES (<300 ms target; Task 4)."""
     with MPV_TRANSITION_LOCK:
+        STATE.phase = PHASE_PLAYBACK_STARTING
         _ambient_props_off()
         _mpv_cmd("set_property", "pause", False)
         _mpv_cmd("set_property", "speed", 1)
@@ -1694,7 +2660,8 @@ def to_live_video():
         ok = mpv_loadfile(LIVE_TS_FIFO)
         _stats_cmd(False)
         STATE.screen = "playing"
-        log("mpv -> live.ts ok=%s" % ok)
+        STATE.phase = PHASE_PLAYBACK_ACTIVE if ok else PHASE_RECOVERING
+        log("mpv -> live.ts ok=%s phase=%s" % (ok, STATE.phase))
     meta = STATE.cast_meta or {}
     who = meta.get("app") or meta.get("title") or "phone"
     show_osd_text("Casting from %s" % who, 5000)
@@ -1788,13 +2755,11 @@ def _art_dominant(path):
     thumbnail; near-black/near-white buckets ignored when others exist).
     Returns (r, g, b) 0-255 or None. TV colours follow the sleeve, like
     the tablet app's artwork-driven theming (technique reimplemented,
-    no code copied)."""
+    no code copied). Uses Pillow (already required by the bootstrap card)
+    instead of spawning an extra ffmpeg pass per track change."""
     try:
-        raw = subprocess.run(
-            ["ffmpeg", "-v", "error", "-i", path,
-             "-vf", "scale=112:112:force_original_aspect_ratio=increase,crop=112:112",
-             "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
-            capture_output=True, timeout=20).stdout
+        from PIL import Image
+        raw = Image.open(path).convert("RGB").resize((112, 112)).tobytes()
     except Exception:
         return None
     if len(raw) < 112 * 112 * 3:
@@ -1817,9 +2782,12 @@ def _np_versioned_copy():
     reliably re-open the SAME image path on loadfile-replace (field:
     track change rendered a new png but the TV kept the old sleeve) —
     a fresh path forces a real reload."""
-    dest = os.path.join(SCREENS_DIR, "nowplaying-v%d.png" % int(time.time() * 1000))
+    src = (NOWPLAYING_JPG_PATH if os.path.exists(NOWPLAYING_JPG_PATH)
+           else NOWPLAYING_PNG_PATH)
+    ext = os.path.splitext(src)[1] or ".jpg"
+    dest = os.path.join(SCREENS_DIR, "nowplaying-v%d%s" % (int(time.time() * 1000), ext))
     try:
-        shutil.copyfile(NOWPLAYING_PNG_PATH, dest)
+        shutil.copyfile(src, dest)
     except OSError as exc:
         log("nowplaying versioned copy failed:", exc)
         return None
@@ -1928,7 +2896,8 @@ def render_nowplaying_card():
         args = ["-i", STATE.art_path]
         if mask_path:
             args += ["-i", mask_path]
-        args += ["-filter_complex", graph, "-frames:v", "1", NOWPLAYING_PNG_PATH]
+        args += ["-filter_complex", graph, "-frames:v", "1", "-q:v", "4",
+                 NOWPLAYING_JPG_PATH]
         ok = _ffmpeg(*args)
     else:
         letter = (title[:1].upper() or "?")
@@ -1938,20 +2907,26 @@ def render_nowplaying_card():
             extra.append("drawtext=fontfile=%s:textfile=%s:x=300:y=310:fontsize=340:fontcolor=white@0.45" % (font, f_letter))
         filt2 = ",".join(extra + [filt])
         ok = _ffmpeg("-f", "lavfi", "-i", "color=c=0x0d0d12:s=1920x1080",
-                     "-vf", filt2, "-frames:v", "1", NOWPLAYING_PNG_PATH)
+                     "-vf", filt2, "-frames:v", "1", "-q:v", "4",
+                     NOWPLAYING_JPG_PATH)
     if ok:
         log("nowplaying card rendered (title=%r art=%s)" % (title, bool(STATE.art_path)))
-        return _np_versioned_copy() or NOWPLAYING_PNG_PATH
+        return _np_versioned_copy() or NOWPLAYING_JPG_PATH
     return False
 
 
 def _np_refresh_sub():
+    """Rewrite nowplaying.ass and reload the SAME subtitle track.
+    mpv 0.40 supports sub-reload; remove/add every tick caused visible
+    overlay churn and extra track work on the Pi."""
     render_nowplaying_ass()
     tracks = _mpv_get("track-list") or []
-    for tr in tracks:
-        if isinstance(tr, dict) and tr.get("type") == "sub" and tr.get("id") is not None:
-            _mpv_cmd("sub-remove", tr.get("id"))
-    _mpv_cmd("sub-add", NOWPLAYING_ASS_PATH, "select")
+    has_sub = any(isinstance(t, dict) and t.get("type") == "sub"
+                  and t.get("selected") for t in tracks)
+    if has_sub:
+        _mpv_cmd("sub-reload")
+    else:
+        _mpv_cmd("sub-add", NOWPLAYING_ASS_PATH, "select")
 
 
 def _nowplaying_tick_loop(gen):
@@ -2010,15 +2985,46 @@ def _audio_add_retry(path):
 
 
 def _card_jpeg_bytes(png_path):
-    """JPEG encode of the 1080p card for the Matroska video track."""
-    jpg = os.path.join(SCREENS_DIR, "nowplaying.jpg")
+    """JPEG bytes of the 1080p card for the H.264 still pipeline.
+    render_nowplaying_card now writes JPEG directly, so the common path
+    is a plain read (one ffmpeg pass saved per track change)."""
+    if png_path.lower().endswith((".jpg", ".jpeg")):
+        try:
+            with open(png_path, "rb") as fh:
+                return fh.read()
+        except OSError as exc:
+            log("card jpeg read failed:", exc)
+            return None
     try:
-        if _ffmpeg("-i", png_path, "-q:v", "4", "-frames:v", "1", jpg):
-            with open(jpg, "rb") as fh:
+        if _ffmpeg("-i", png_path, "-q:v", "4", "-frames:v", "1", NOWPLAYING_JPG_PATH):
+            with open(NOWPLAYING_JPG_PATH, "rb") as fh:
                 return fh.read()
     except OSError as exc:
         log("card jpeg failed:", exc)
     return None
+
+
+def _apply_art_b64(art_b64):
+    """Decode phone artwork JPEG base64 into screens/art.jpg.
+    Returns True only when the bytes changed (new sleeve)."""
+    if not art_b64 or len(art_b64) >= 400000:
+        return False
+    try:
+        raw = base64.b64decode(art_b64)
+        if raw[:2] != b"\xff\xd8":
+            return False
+        tmp = os.path.join(SCREENS_DIR, ".art.jpg.tmp")
+        with open(tmp, "wb") as fh:
+            fh.write(raw)
+        STATE.art_path = os.path.join(SCREENS_DIR, "art.jpg")
+        os.replace(tmp, STATE.art_path)
+        new_hash = hashlib.md5(raw).hexdigest()
+        changed = (new_hash != getattr(STATE, "art_hash", None))
+        STATE.art_hash = new_hash
+        return changed
+    except Exception as exc:
+        log("artwork decode failed:", exc)
+        return False
 
 
 def _card_h264_au(jpeg_bytes):
@@ -2121,7 +3127,7 @@ def _card_h264_segment(jpeg_bytes, fps, count):
         return None
 
 
-def to_audio_png():
+def to_audio_png(gen=None):
     """Audio-only: ONE continuous MPEG-TS stream (AAC + H.264
     still card frames). mpv loadfiles live.ts once per session
     and never reloads on track change — audio is a separate
@@ -2129,6 +3135,9 @@ def to_audio_png():
     requirement). The FIFO writer thread starts BEFORE this
     (begin_rtsp_session) so mpv's read-open unblocks immediately."""
     with MPV_TRANSITION_LOCK:
+        if gen is not None and (not STATE.casting or STATE.session_gen != gen):
+            return
+        STATE.phase = PHASE_PLAYBACK_STARTING
         _mpv_cmd("set_property", "pause", False)
         _mpv_cmd("set_property", "speed", 1)
         _set_loop(True)
@@ -2138,6 +3147,8 @@ def to_audio_png():
             card_path = render_nowplaying_card() or NOWPLAYING_PNG_PATH
         except Exception as exc:
             log("nowplaying card render failed (static fallback):", exc)
+        if gen is not None and (not STATE.casting or STATE.session_gen != gen):
+            return
         _clear_audio_files()
         # Live-edge playback: cache OFF + tiny probe. Leftover
         # cache properties from link sessions persist on the one
@@ -2166,18 +3177,20 @@ def to_audio_png():
         ok = mpv_loadfile(LIVE_TS_FIFO)
         _stats_cmd(False)
         STATE.screen = "audio"
-        log("mpv -> live.ts audio+card stream ok=%s" % ok)
-        # Encode the initial card AFTER loadfile: audio starts as
-        # soon as the writer drains the queued RTP frames; the
-        # card AU joins a few seconds later at its synthesized
-        # PTS (self-test: encode-first delayed start ~9 s).
-        try:
-            au = _card_h264_segment(_card_jpeg_bytes(card_path), 1, 8)
-        except Exception as exc:
-            au = None
-            log("initial card encode failed:", exc)
-        if au:
-            _queue_live("img", au, 0)
+        STATE.phase = PHASE_PLAYBACK_ACTIVE if ok else PHASE_RECOVERING
+        log("mpv -> live.ts audio+card stream ok=%s phase=%s" % (ok, STATE.phase))
+    # Encode the initial card AFTER releasing the transition lock and
+    # loadfile: audio starts as soon as the writer drains queued RTP
+    # frames; a 5 s ffmpeg encode must never block a TEARDOWN/toggle.
+    if gen is not None and (not STATE.casting or STATE.session_gen != gen):
+        return
+    try:
+        au = _card_h264_segment(_card_jpeg_bytes(card_path), 1, 8)
+    except Exception as exc:
+        au = None
+        log("initial card encode failed:", exc)
+    if au and (gen is None or STATE.session_gen == gen):
+        _queue_live("img", au, 0)
 
 
 def mpv_health_loop():
@@ -2208,6 +3221,8 @@ def mpv_health_loop():
                 to_idle("mpv crash restart")
         elif not up and was_up:
             STATE.mpv_up = False
+            if not STATE.casting and not STATE.link_active:
+                STATE.phase = PHASE_RECOVERING
             log("mpv IPC down (process died; castpanel-mpv unit restarts it)")
         was_up = up
 
@@ -2222,7 +3237,7 @@ def _link_time_pos():
 # second player: one mpv, cache props per load, phone re-picks the
 # rung. Knobs live in settings.json (watchCacheSecs, watchInitialWait,
 # watchRebufferWait, watchMaxBytesMiB, abrEnabled) with safe defaults.
-WATCH_RUNGS = ["480p", "720p", "1080p"]
+WATCH_RUNGS = ["720p", "1080p"]
 WATCH_RUNG_BPS = {"480p": 1200000, "720p": 3000000, "1080p": 6000000}
 
 
@@ -2284,18 +3299,45 @@ def _watch_request_reresolve(rung, reason, position):
         pass
     _watch_notice(txt)
     log("watch ABR: %s -> %s at %.1fs (%s)" % (reason, rung, position, txt))
-    sender = STATE.ws_sender
-    if sender is not None:
-        try:
-            sender({"type": "watch.reresolve", "rung": rung,
-                    "reason": reason,
-                    "position": round(float(position or 0), 2)})
-        except Exception:
-            pass
+    _ws_broadcast({"type": "watch.reresolve", "rung": rung,
+                   "reason": reason,
+                   "position": round(float(position or 0), 2)})
+
+
+def _youtube_video_id(url):
+    """Extract a video id from youtube/youtu.be URLs (for thumbnails)."""
+    try:
+        u = urllib.parse.urlsplit(url or "")
+        host = (u.hostname or "").lower()
+        if "youtu.be" in host:
+            vid = u.path.strip("/").split("/")[0]
+            return vid if re.match(r"^[A-Za-z0-9_-]{6,}$", vid or "") else ""
+        if "youtube" in host:
+            qs = urllib.parse.parse_qs(u.query)
+            vals = qs.get("v") or []
+            if vals and re.match(r"^[A-Za-z0-9_-]{6,}$", vals[0]):
+                return vals[0]
+            m = re.match(r"/(?:shorts|live|embed)/([A-Za-z0-9_-]{6,})",
+                         u.path or "")
+            if m:
+                return m.group(1)
+    except Exception:
+        pass
+    return ""
+
+
+def _link_thumbnail(url, explicit=""):
+    if explicit:
+        return str(explicit)
+    vid = _youtube_video_id(url)
+    if vid:
+        return "https://i.ytimg.com/vi/%s/hqdefault.jpg" % vid
+    return ""
 
 
 def start_link_player(url, audio_url, title, vcodec="", skip_segments=None,
-                      rung="", bitrate_bps=0, start_pos=0.0, reresolve=False):
+                      rung="", bitrate_bps=0, start_pos=0.0, reresolve=False,
+                      fast=False, thumb="", is_live=False, referrer=""):
     """Lane AF-2 via the ONE mpv (WH021): per-file hwdec/cache, loadfile
     replace, ack `playing` only after a real time-pos (WH015 section 3
     honesty). Returns (ok, err)."""
@@ -2315,8 +3357,13 @@ def start_link_player(url, audio_url, title, vcodec="", skip_segments=None,
     with CAST_LOCK:
         STATE.session_gen += 1
         gen = STATE.session_gen
+        STATE.session_id = secrets.token_hex(6)
         STATE.link_skip = segs
+        STATE.link_source = str(url or "")
+        STATE.link_thumb_url = _link_thumbnail(url, thumb)
+        STATE.link_is_live = bool(is_live)
         # WH024 watch state for this load (resume/climb bookkeeping).
+        STATE.link_kind = "link"
         STATE.watch_rung = rung if rung in WATCH_RUNGS else ""
         STATE.watch_target_bps = (int(bitrate_bps or 0)
                                   or WATCH_RUNG_BPS.get(STATE.watch_rung,
@@ -2328,8 +3375,10 @@ def start_link_player(url, audio_url, title, vcodec="", skip_segments=None,
             STATE.watch_reresolve_attempts = 0
         STATE.watch_last_switch = time.time()
         STATE.link_duration = 0.0
+        STATE.phase = PHASE_PLAYBACK_STARTING
         # copy path: nocopy HW-overlay scanout is black on this Pi (owner-confirmed 2026-12-15)
         _mpv_cmd("set_property", "hwdec", "v4l2m2m-copy" if h264 else "no")
+        _apply_zoom(IPTV.get_global_zoom())
         _mpv_cmd("set_property", "pause", False)  # WH024: cache-pause-initial governs the first hold
         _mpv_cmd("set_property", "speed", 1)
         _set_loop(False)
@@ -2348,22 +3397,30 @@ def start_link_player(url, audio_url, title, vcodec="", skip_segments=None,
         # bar), steady state resumes at watchRebufferWait (10 s
         # cushion). Mirror lanes reset every one of these props.
         _watch_secs = int(_watch_knob("watchCacheSecs", 60))
-        _watch_mib = int(_watch_knob("watchMaxBytesMiB", 150))
+        # 64 MiB default (was 150): the 1 GB Pi must keep headroom for
+        # the single mpv + system; settings.json can still override.
+        _watch_mib = int(_watch_knob("watchMaxBytesMiB", 64))
         _mpv_cmd("set_property", "cache", "yes")
         _mpv_cmd("set_property", "cache-secs", str(_watch_secs))
         _mpv_cmd("set_property", "demuxer-max-bytes", "%dMiB" % _watch_mib)
-        _mpv_cmd("set_property", "demuxer-max-back-bytes", "32MiB")
+        _mpv_cmd("set_property", "demuxer-max-back-bytes", "16MiB")
         _mpv_cmd("set_property", "demuxer-readahead-secs", str(_watch_secs))
         _mpv_cmd("set_property", "cache-on-disk", "no")
         _mpv_cmd("set_property", "cache-pause", "yes")
         _mpv_cmd("set_property", "cache-pause-initial",
-                 "no" if reresolve else "yes")
+                 "no" if (reresolve or fast) else "yes")
         _mpv_cmd("set_property", "cache-pause-wait",
+                 "2" if fast else
                  str(int(_watch_knob("watchRebufferWait", 10)) if reresolve
                      else int(_watch_knob("watchInitialWait", 30))))
         t0 = time.monotonic()
         _clear_audio_files()
         _mpv_cmd("set_property", "demuxer-lavf-format", "")
+        if referrer:
+            _mpv_cmd("set_property", "http-header-fields",
+                     ["Referer: " + str(referrer)])
+        else:
+            _mpv_cmd("set_property", "http-header-fields", [])
         ok_link = mpv_loadfile(url)
         # NOTE: separate audio is audio-added only AFTER time-pos
         # proves the demuxer is up (immediate audio-add fails with
@@ -2447,38 +3504,53 @@ def start_link_player(url, audio_url, title, vcodec="", skip_segments=None,
             STATE.link_active = True
             STATE.link_title = title or url
             STATE.watch_started = True
+            STATE.phase = PHASE_PLAYBACK_ACTIVE
             log("link playing after %.1fs: %s"
                 % (time.monotonic() - t0, STATE.link_title))
             threading.Thread(target=_link_watcher, args=(gen,),
                              daemon=True, name="link-watch").start()
-            return True, ""
-        STATE.link_skip = []
-        to_idle("link load failed")
-        log("link load failed (no time-pos in 20s): %s" % url)
-        return False, "link_unplayable"
+        else:
+            STATE.link_skip = []
+            to_idle("link load failed")
+            log("link load failed (no time-pos in 20s): %s" % url)
+            return False, "link_unplayable"
+    _send_watch_status()
+    _broadcast_snapshot()
+    return True, ""
 
 
 def _send_watch_status():
     """WH025: Pi->phone watch status push (1 Hz from the watcher +
-    on-change after transport commands). Never raises."""
+    on-change after transport commands). Broadcast to every phone.
+    Never raises."""
     try:
-        sender = STATE.ws_sender
-        if sender is None or not STATE.link_active:
+        if STATE is None or not STATE.link_active:
             return
         pos = _link_time_pos()
         sid_v = _mpv_get("sid")
         # mpv reports False/"no" with no subtitle track; bool is an int
-        # subclass in Python and track ids start at 1 \u2014 normalize both.
+        # subclass in Python and track ids start at 1 — normalize both.
         sid_n = sid_v if (isinstance(sid_v, int) and not isinstance(sid_v, bool)
                           and sid_v > 0) else None
-        sender({"type": "watch.status",
-                "position": round(float(pos), 3) if pos is not None else None,
-                "duration": round(float(STATE.link_duration or 0), 3),
-                "paused": _mpv_get("pause") is True,
-                "speed": float(_mpv_get("speed") or 1),
-                "sid": sid_n,
-                "title": STATE.link_title or "",
-                "thumb": getattr(STATE, "link_thumb_url", "") or ""})
+        caps = _media_capabilities()
+        _ws_broadcast({
+            "type": "watch.status",
+            "sessionId": getattr(STATE, "session_id", "") or "",
+            "kind": _current_kind(),
+            "position": round(float(pos), 3) if pos is not None else None,
+            "duration": round(float(STATE.link_duration or 0), 3),
+            "paused": _mpv_get("pause") is True,
+            "speed": float(_mpv_get("speed") or 1),
+            "sid": sid_n,
+            "title": STATE.link_title or "",
+            "thumb": getattr(STATE, "link_thumb_url", "") or "",
+            "isLive": bool(getattr(STATE, "link_is_live", False)),
+            "capabilities": caps,
+            "canPause": caps["canPause"], "canSeek": caps["canSeek"],
+            "canSpeed": caps["canSpeed"], "canVolume": caps["canVolume"],
+            "canMute": caps["canMute"], "canNext": caps["canNext"],
+            "canPrev": caps["canPrev"],
+        })
     except Exception:
         pass
 
@@ -2497,16 +3569,13 @@ def _link_watcher(gen):
                 title = STATE.link_title
                 STATE.link_title = ""
                 STATE.watch_started = False
+                STATE.session_id = ""
                 to_idle("link EOF")
                 log("link ended naturally: %s" % title)
-                sender = STATE.ws_sender
-                if sender is not None:
-                    try:
-                        sender({"type": "session.state", "state": "idle",
-                                "position": round(float(pos or 0), 2),
-                                "duration": round(float(dur or 0), 2)})
-                    except Exception:
-                        pass
+                _ws_broadcast({"type": "session.state", "state": "idle",
+                               "position": round(float(pos or 0), 2),
+                               "duration": round(float(dur or 0), 2)})
+                _broadcast_snapshot()
 
     abr_on = bool(_watch_knob("abrEnabled", True))
     m_pos = None
@@ -2547,17 +3616,37 @@ def _link_watcher(gen):
                            and eff_pos >= STATE.link_duration - 8)
             if (STATE.watch_started and not reached_end
                     and STATE.watch_reresolve_attempts < 3):
-                # Stream died mid-play (expired googlevideo URL etc.):
-                # ask the phone for a fresh URL at the saved position.
-                # Stay in the loop until it answers (its load bumps
-                # session_gen, which exits us) or attempts run out.
+                # Stream died mid-play (expired URL etc.): a page link the
+                # Pi resolved itself is re-resolved locally; phone-resolved
+                # streams ask the phone for a fresh URL at the saved
+                # position. Stay in the loop until it answers (its load
+                # bumps session_gen, which exits us) or attempts run out.
+                web_page = (STATE.link_kind == "web"
+                            and (STATE.link_source or "").startswith(
+                                ("http://", "https://"))
+                            and not _is_direct_media_url(STATE.link_source))
                 if time.time() - death_at >= 20:
                     death_at = time.time()
                     STATE.watch_reresolve_attempts += 1
-                    log("link stream died at %.1fs (attempt %d) -> reresolve"
-                        % (eff_pos, STATE.watch_reresolve_attempts))
-                    _watch_request_reresolve(
-                        STATE.watch_rung or "720p", "expiry", eff_pos)
+                    if web_page:
+                        log("web stream died at %.1fs -> Pi reresolve (attempt %d)"
+                            % (eff_pos, STATE.watch_reresolve_attempts))
+                        try:
+                            _mpv_cmd("script-message-to", "castpanel-stats",
+                                     "watch-begin", "0")
+                        except Exception:
+                            pass
+                        _watch_notice("Resuming\u2026")
+                        threading.Thread(
+                            target=_web_reresolve_job,
+                            args=(STATE.link_source, eff_pos,
+                                  STATE.link_title, gen),
+                            daemon=True, name="web-reresolve").start()
+                    else:
+                        log("link stream died at %.1fs (attempt %d) -> reresolve"
+                            % (eff_pos, STATE.watch_reresolve_attempts))
+                        _watch_request_reresolve(
+                            STATE.watch_rung or "720p", "expiry", eff_pos)
                 time.sleep(0.5)
                 continue
             _idle_exit(pos, STATE.link_duration)
@@ -2635,14 +3724,14 @@ def _link_watcher(gen):
                         WATCH_RUNGS[ridx - 1], "throttle",
                         float(pos or STATE.watch_position or 0))
                     ahead_good = 0
-                nxt_bps = WATCH_RUNG_BPS[WATCH_RUNGS[min(ridx + 1, 2)]]
+                nxt_bps = WATCH_RUNG_BPS[WATCH_RUNGS[min(ridx + 1, len(WATCH_RUNGS) - 1)]]
                 clean = (ahead_f is not None and ahead_f >= 45
                          and (drop_rate is None or drop_rate < 0.5)
                          and thr == 0
                          and (fill_bps is None
                               or fill_bps >= 1.5 * nxt_bps))
                 ahead_good = ahead_good + 1 if clean else 0
-                if ahead_good >= 15 and switch_ok and ridx < 2:
+                if ahead_good >= 15 and switch_ok and ridx < len(WATCH_RUNGS) - 1:
                     nxt = WATCH_RUNGS[ridx + 1]
                     if nxt != "1080p" or not STATE.watch_climbed_1080:
                         if nxt == "1080p":
@@ -2655,16 +3744,1505 @@ def _link_watcher(gen):
 
 
 def stop_link_player():
-    """Stop AF-2 in the SAME mpv -> idle. Caller must NOT hold
-    CAST_LOCK (non-reentrant); end_cast_session inlines this."""
+    """Stop AF-2 / Live TV / local movie in the SAME mpv -> idle.
+    Caller must NOT hold CAST_LOCK (non-reentrant); end_cast_session
+    inlines this."""
     with CAST_LOCK:
+        was_kind = getattr(STATE, "link_kind", "link")
+        was_live = was_kind == "live"
+        was_movie = was_kind == "movie"
         STATE.session_gen += 1
+        STATE.session_id = ""
         STATE.link_active = False
         STATE.link_skip = []
         STATE.link_title = ""
+        STATE.link_source = ""
+        STATE.link_thumb_url = ""
+        STATE.link_is_live = False
         STATE.watch_started = False
         STATE.watch_position = 0.0
-        to_idle("link stop")
+        STATE.link_kind = ""
+        if was_live:
+            STATE.live_error = None
+            STATE.live_codec_warning = ""
+        if was_movie:
+            STATE.media_path = ""
+        to_idle("link stop" if was_kind == "link" else "%s stop" % was_kind)
+    if was_live:
+        _send_iptv_state("idle")
+    elif was_movie:
+        _send_media_state("idle")
+
+
+# ---------------------------------------------------------------- Live TV / movies / web / CEC (Phases 1-7)
+
+LIVE_TRY_SECONDS = 9.0
+LIVE_STALL_SECONDS = 25.0
+LIVE_MAX_ATTEMPTS = 12
+VIDEO_EXTS = (".mp4", ".mkv", ".webm", ".avi", ".mov", ".m4v", ".ts", ".mpg", ".mpeg")
+AUDIO_EXTS = (".mp3", ".aac", ".m4a", ".flac", ".ogg", ".wav", ".opus")
+CEC_DEV = "/dev/cec0"
+
+
+REVISION_LOCK = threading.Lock()
+
+
+def _next_revision():
+    """Monotonic state revision shared by every push/snapshot."""
+    if STATE is None:
+        return 0
+    with REVISION_LOCK:
+        STATE.revision = int(getattr(STATE, "revision", 0)) + 1
+        return STATE.revision
+
+
+def _ws_broadcast(payload, bump=True):
+    """Send one payload to EVERY connected phone (multi-device sync)."""
+    if STATE is None:
+        return 0
+    if isinstance(payload, dict) and bump and "revision" not in payload:
+        payload = dict(payload)
+        payload["revision"] = _next_revision()
+        payload["seq"] = payload["revision"]
+    try:
+        return STATE.ws_clients.broadcast(payload)
+    except Exception:
+        return 0
+
+
+def _current_kind():
+    """Authoritative media kind for the state snapshot."""
+    if STATE is None:
+        return "idle"
+    if STATE.casting:
+        return "audio" if STATE.session_media == "a" else "cast"
+    if STATE.link_active:
+        kind = STATE.link_kind or "link"
+        if kind == "live":
+            return "iptv"
+        if kind == "movie":
+            return "link"
+        if kind == "web":
+            return "link"
+        src = (STATE.link_source or "").lower()
+        return "youtube" if ("youtube.com" in src or "youtu.be" in src) \
+            else "link"
+    if STATE.screen in ("ambient", "ambient_photo") or (
+            STATE.ambient_enabled
+            and STATE.phase in (PHASE_AMBIENT_STARTING, PHASE_AMBIENT_ACTIVE)):
+        return "ambient"
+    return "idle"
+
+
+def _media_capabilities():
+    """Controls that can actually do something in the current kind."""
+    kind = _current_kind()
+    caps = {"canPause": False, "canSeek": False, "canSpeed": False,
+            "canVolume": True, "canMute": True, "canNext": False,
+            "canPrev": False, "canStop": kind != "idle"}
+    if kind in ("youtube", "link"):
+        caps.update(canPause=True, canSpeed=True, canNext=False,
+                    canPrev=False)
+        caps["canSeek"] = (not STATE.link_is_live
+                           and float(STATE.link_duration or 0) > 0)
+    elif kind == "iptv":
+        caps.update(canPause=True, canNext=True, canPrev=True)
+    elif kind in ("cast", "audio"):
+        caps.update(canPause=True)
+    elif kind == "ambient":
+        caps.update(canPause=True, canNext=True, canPrev=True)
+    elif kind == "idle":
+        caps.update(canVolume=False, canMute=False)
+    return caps
+
+
+def _build_state_snapshot(rev=None):
+    """One authoritative snapshot (REST /state and WS state.get)."""
+    if STATE is None:
+        return {"type": "state.snapshot", "revision": 0, "seq": 0,
+                "kind": "idle", "playback": {"state": "idle"}}
+    if rev is None:
+        rev = int(getattr(STATE, "revision", 0))
+    kind = _current_kind()
+    caps = _media_capabilities()
+    position = None
+    duration = 0.0
+    paused = False
+    speed = 1.0
+    state = "idle"
+    title = ""
+    thumb = ""
+    source = ""
+    error = None
+    status = ""
+    is_live = False
+    media = {}
+    if kind in ("youtube", "link", "iptv"):
+        pos = _link_time_pos()
+        try:
+            position = round(float(pos), 3) if pos is not None else None
+        except (TypeError, ValueError):
+            position = None
+        try:
+            duration = round(float(STATE.link_duration or 0), 3)
+        except (TypeError, ValueError):
+            duration = 0.0
+        paused = _mpv_get("pause") is True
+        try:
+            speed = float(_mpv_get("speed") or 1)
+        except (TypeError, ValueError):
+            speed = 1.0
+        title = STATE.link_title or ""
+        thumb = getattr(STATE, "link_thumb_url", "") or ""
+        is_live = bool(getattr(STATE, "link_is_live", False)) \
+            or kind == "iptv"
+        if is_live:
+            duration = 0.0
+        source = (STATE.link_source if kind != "iptv"
+                  else (STATE.live_source_name or "iptv"))
+        state = ("paused" if paused else
+                 ("playing" if STATE.phase == PHASE_PLAYBACK_ACTIVE
+                  else "starting"))
+        error = STATE.live_error if kind == "iptv" else None
+        status = STATE.live_codec_warning if kind == "iptv" else ""
+        media = {"channelId": STATE.live_channel_id if kind == "iptv" else "",
+                 "sourceIndex": (getattr(STATE, "live_stream_idx", 0)
+                                 if kind == "iptv" else 0),
+                 "sourceCount": (len(getattr(STATE, "live_streams", []) or [])
+                                 if kind == "iptv" else 0),
+                 "rung": getattr(STATE, "watch_rung", "") if kind != "iptv" else ""}
+    elif kind in ("cast", "audio"):
+        meta = STATE.cast_meta or {}
+        title = str(meta.get("title") or "")
+        artist = str(meta.get("artist") or "")
+        if artist:
+            title = ("%s - %s" % (title, artist)).strip(" -")
+        source = str(meta.get("app") or ("rtsp-audio" if kind == "audio"
+                                         else "rtsp"))
+        try:
+            position = round(float(meta.get("positionMs") or 0) / 1000.0, 3)
+        except (TypeError, ValueError):
+            position = None
+        try:
+            duration = round(float(meta.get("durationMs") or 0) / 1000.0, 3)
+        except (TypeError, ValueError):
+            duration = 0.0
+        paused = not bool(meta.get("playing"))
+        state = "playing" if STATE.casting and not paused else (
+            "paused" if STATE.casting else "starting")
+        media = {"album": meta.get("album") or "",
+                 "artist": meta.get("artist") or "",
+                 "app": meta.get("app") or "",
+                 "bitrate": meta.get("bitrate") or 0}
+    elif kind == "ambient":
+        title = "Ambient photos"
+        source = "ambient"
+        state = "playing" if STATE.phase == PHASE_AMBIENT_ACTIVE else "starting"
+        position = None
+        duration = 0.0
+        media = {"photos": len(_ambient_photos()),
+                 "enabled": bool(STATE.ambient_enabled),
+                 "refreshing": bool(STATE.ambient_refreshing)}
+        error = STATE.ambient_last_error
+    session_id = getattr(STATE, "session_id", "") or ""
+    playback = {"state": state, "position": position, "duration": duration,
+                "speed": speed, "paused": paused, "isLive": is_live}
+    return {
+        "type": "state.snapshot", "revision": rev, "seq": rev,
+        "sessionId": session_id, "kind": kind, "source": source,
+        "title": title, "thumbnail": thumb, "thumb": thumb,
+        "playback": playback, "position": position, "duration": duration,
+        "speed": speed, "paused": paused, "isLive": is_live,
+        "capabilities": caps, "error": error, "status": status,
+        "media": media, "screen": STATE.screen, "phase": STATE.phase,
+        "updatedAt": round(time.time(), 3),
+    }
+
+
+def _broadcast_snapshot():
+    """Bump revision and push the authoritative snapshot to all phones."""
+    if STATE is None:
+        return None
+    snap = _build_state_snapshot(_next_revision())
+    _ws_broadcast(snap, bump=False)
+    return snap
+
+
+def _remote_ack(action, ok=True, **extra):
+    res = {"type": "command.ack", "action": action, "ok": bool(ok),
+           "revision": int(getattr(STATE, "revision", 0)),
+           "sessionId": getattr(STATE, "session_id", "") or ""}
+    res.update(extra)
+    return res
+
+
+def _remote_finish(action, ok=True, **extra):
+    """Push fresh status/snapshot after a successful remote command."""
+    if STATE is not None:
+        try:
+            _send_watch_status()
+        except Exception:
+            pass
+        snap = _broadcast_snapshot()
+        if snap is not None:
+            extra.setdefault("revision", snap.get("revision"))
+            extra.setdefault("state", snap.get("playback", {}).get("state"))
+    return _remote_ack(action, ok, **extra)
+
+
+def _execute_remote_command(action, msg=None):
+    """One dispatcher for every phone remote/nav/transport command (WS
+    session.command + REST /remote). Returns an ack dict; never raises.
+    Works for YouTube/link/audio/cast/ambient/IPTV through the ONE mpv
+    (IPC) and cec-ctl for TV navigation keys."""
+    msg = msg if isinstance(msg, dict) else {}
+    action = str(action or "").strip()
+    if STATE is None:
+        return {"type": "command.ack", "action": action, "ok": False,
+                "error": "not_ready"}
+    kind = _current_kind()
+    try:
+        if action in ("state", "get_state", "snapshot", "status"):
+            snap = _build_state_snapshot()
+            snap["action"] = action
+            snap["ok"] = True
+            return snap
+        if action == "stop":
+            if STATE.casting:
+                end_cast_session("remote stop")
+            elif STATE.link_active or STATE.link_kind:
+                stop_link_player()
+            return _remote_finish("stop", True, stateName="idle")
+        if action in ("pause", "play", "resume", "play_pause", "toggle"):
+            if kind == "idle":
+                return _remote_ack(action, False, error="nothing_playing")
+            if action in ("play_pause", "toggle"):
+                want = not (_mpv_get("pause") is True)
+            else:
+                want = action == "pause"
+            ok = _mpv_cmd("set_property", "pause", bool(want))
+            if not ok:
+                return _remote_ack(action, False, error="mpv_unavailable")
+            return _remote_finish(action, True,
+                                  paused=bool(want),
+                                  title=STATE.link_title or "")
+        if action in ("seek", "seek_to"):
+            caps = _media_capabilities()
+            if not caps["canSeek"] or kind in ("iptv", "cast", "audio",
+                                               "ambient", "idle"):
+                return _remote_ack(action, False, error="not_seekable")
+            try:
+                pos = float(msg.get("position", msg.get("value", 0)) or 0)
+            except (TypeError, ValueError):
+                return _remote_ack(action, False, error="bad_position")
+            if pos < 0:
+                return _remote_ack(action, False, error="bad_position")
+            ok = _mpv_cmd("seek", pos, "absolute+exact")
+            if not ok:
+                return _remote_ack(action, False, error="mpv_unavailable")
+            time.sleep(0.12)
+            return _remote_finish(action, True, position=round(pos, 3))
+        if action in ("seek_rel", "seek_forward", "seek_back",
+                      "seek_backward", "skip_forward", "skip_back"):
+            if not _media_capabilities()["canSeek"]:
+                return _remote_ack(action, False, error="not_seekable")
+            try:
+                delta = abs(float(msg.get("delta",
+                                         msg.get("seconds", 10)) or 10))
+            except (TypeError, ValueError):
+                delta = 10.0
+            if action in ("seek_back", "seek_backward", "skip_back"):
+                delta = -delta
+            ok = _mpv_cmd("seek", delta, "relative")
+            if not ok:
+                return _remote_ack(action, False, error="mpv_unavailable")
+            time.sleep(0.12)
+            return _remote_finish(action, True, delta=round(delta, 2))
+        if action == "speed":
+            if kind == "idle":
+                return _remote_ack(action, False, error="nothing_playing")
+            try:
+                speed = float(msg.get("speed", msg.get("value", 1)) or 1)
+            except (TypeError, ValueError):
+                return _remote_ack(action, False, error="bad_speed")
+            if not (0.25 <= speed <= 4.0):
+                return _remote_ack(action, False, error="bad_speed")
+            ok = _mpv_cmd("set_property", "speed", speed)
+            if not ok:
+                return _remote_ack(action, False, error="mpv_unavailable")
+            return _remote_finish(action, True, speed=speed)
+        if action == "volume":
+            if kind == "idle":
+                return _remote_ack(action, False, error="nothing_playing")
+            try:
+                if msg.get("value") is not None:
+                    val = max(0.0, min(130.0, float(msg.get("value"))))
+                    ok = _mpv_cmd("set_property", "volume", val)
+                else:
+                    delta = float(msg.get("delta", 5) or 5)
+                    ok = _mpv_cmd("add", "volume", delta)
+            except (TypeError, ValueError):
+                return _remote_ack(action, False, error="bad_volume")
+            if not ok:
+                return _remote_ack(action, False, error="mpv_unavailable")
+            vol = _mpv_get("volume")
+            return _remote_finish(action, True,
+                                  volume=round(float(vol), 1)
+                                  if isinstance(vol, (int, float)) else None)
+        if action == "mute":
+            if kind == "idle":
+                return _remote_ack(action, False, error="nothing_playing")
+            if "value" in msg or "mute" in msg:
+                want = bool(msg.get("value", msg.get("mute")))
+                ok = _mpv_cmd("set_property", "mute", want)
+            else:
+                ok = _mpv_cmd("cycle", "mute")
+            if not ok:
+                return _remote_ack(action, False, error="mpv_unavailable")
+            muted = _mpv_get("mute")
+            return _remote_finish(action, True,
+                                  muted=muted if isinstance(muted, bool) else None)
+        if action == "sid":
+            sid_v = msg.get("sid")
+            try:
+                val = ("no" if sid_v in (None, "off", -1, False)
+                       else int(sid_v))
+            except (TypeError, ValueError):
+                return _remote_ack(action, False, error="bad_sid")
+            ok = _mpv_cmd("set_property", "sid", val)
+            if not ok:
+                return _remote_ack(action, False, error="mpv_unavailable")
+            return _remote_finish(action, True, sid=(None if val == "no" else val))
+        if action == "sub_add":
+            sub_url = str(msg.get("url", ""))
+            if not sub_url.startswith(("http://", "https://")):
+                return _remote_ack(action, False, error="bad_url")
+            ok = _mpv_cmd("sub-add", sub_url, "auto")
+            if not ok:
+                return _remote_ack(action, False, error="mpv_unavailable")
+            return _remote_finish(action, True)
+        if action in ("next", "prev", "previous"):
+            forward = action == "next"
+            if kind == "iptv":
+                res = _switch_live_source(1 if forward else -1)
+                return _remote_finish(action, bool(res.get("ok")),
+                                      error=res.get("error"))
+            if kind == "ambient" or STATE.screen in ("ambient",
+                                                     "ambient_photo"):
+                ok = _mpv_cmd("playlist-next" if forward else "playlist-prev")
+                if not ok:
+                    return _remote_ack(action, False,
+                                       error="mpv_unavailable")
+                return _remote_finish(action, True)
+            return _remote_ack(action, False, error="no_playlist")
+        if action in ("volume_up", "volume_down"):
+            return _remote_finish(action, True, cec=_cec_action(action))
+        nav = action
+        if action == "nav":
+            nav = str(msg.get("key") or msg.get("name") or "").strip()
+        nav_alias = {"back": "exit", "home": "root_menu",
+                     "menu": "setup_menu", "info": "display_information",
+                     "select_key": "select"}
+        nav = nav_alias.get(nav, nav)
+        if nav in CEC_UI_CMDS or nav in ("tv_on", "power_on", "tv_off",
+                                         "power_off"):
+            res = _cec_action(nav)
+            return _remote_finish(action, bool(res.get("ok")),
+                                  cec=res, tv=res)
+        return _remote_ack(action, False, error="unknown_command")
+    except Exception as exc:
+        log("remote command %r failed: %s" % (action, exc))
+        return _remote_ack(action, False, error="remote_failed",
+                           detail=str(exc)[:120])
+
+
+def _send_iptv_state(state, title="", error="", message="", quality="",
+                     codec="", codecWarning="", attempt=0,
+                     source=None, sourceIndex=None, sourceCount=None):
+    if source is None:
+        source = getattr(STATE, "live_source_name", "") or ""
+    if sourceIndex is None:
+        sourceIndex = getattr(STATE, "live_stream_idx", 0)
+    if sourceCount is None:
+        sourceCount = len(getattr(STATE, "live_streams", []) or [])
+    _ws_broadcast({
+        "type": "iptv.state", "state": state, "kind": "live",
+        "channelId": getattr(STATE, "live_channel_id", "") if state != "idle" else "",
+        "title": title or (STATE.link_title if state != "idle" else ""),
+        "error": error or None, "message": message or "",
+        "quality": quality or "", "codec": codec or "",
+        "codecWarning": codecWarning or "", "attempt": int(attempt or 0),
+        "source": source or "", "sourceIndex": int(sourceIndex or 0),
+        "sourceCount": int(sourceCount or 0),
+    })
+
+
+def _send_media_state(state, title="", error="", message="",
+                      codecWarning=""):
+    _ws_broadcast({
+        "type": "media.state", "state": state, "kind": "movie",
+        "title": title or (STATE.link_title if state != "idle" else ""),
+        "path": getattr(STATE, "media_path", "") if state != "idle" else "",
+        "error": error or None, "message": message or "",
+        "codecWarning": codecWarning or "",
+    })
+
+
+def _now_playing_summary():
+    kind = STATE.link_kind if STATE.link_active else ""
+    if kind not in ("live", "movie"):
+        return {"active": False, "kind": "", "id": "", "title": "",
+                "state": "idle", "error": None, "codecWarning": "",
+                "mediaPath": ""}
+    st = "playing" if STATE.phase == PHASE_PLAYBACK_ACTIVE else "starting"
+    return {
+        "active": True, "kind": kind,
+        "id": STATE.live_channel_id if kind == "live" else "",
+        "title": STATE.link_title,
+        "state": st,
+        "error": STATE.live_error if kind == "live" else None,
+        "codecWarning": (STATE.live_codec_warning if kind == "live" else ""),
+        "mediaPath": STATE.media_path if kind == "movie" else "",
+        "source": (getattr(STATE, "live_source_name", "") if kind == "live" else ""),
+        "sourceIndex": (getattr(STATE, "live_stream_idx", 0) if kind == "live" else 0),
+        "sourceCount": (len(getattr(STATE, "live_streams", []) or []) if kind == "live" else 0),
+    }
+
+
+def _iptv_auto_loop():
+    """Daily iptv-org refresh: first boot fills the DB, then once per day.
+    Offline or failed refresh keeps the old data and retries in 30 min."""
+    time.sleep(3)
+    while True:
+        delay = 3600
+        try:
+            st = IPTV.status()
+            if st["channelCount"] == 0 or IPTV.age_seconds() > iptv.CATALOGUE_TTL:
+                log("iptv refresh start (channels=%d age=%.0fs)"
+                    % (st["channelCount"], IPTV.age_seconds()))
+                res = IPTV.refresh(force=(st["channelCount"] == 0))
+                if res.get("ok"):
+                    log("iptv refresh ok: changed=%s" % res.get("changed"))
+                else:
+                    log("iptv refresh failed (keeping old data):", res.get("error"))
+                    delay = 1800
+        except Exception as exc:
+            log("iptv auto loop error:", exc)
+            delay = 1800
+        time.sleep(delay)
+
+
+def _set_http_headers(att):
+    fields = ["User-Agent: " + (att.get("user_agent") or iptv.UA_STREAM)]
+    if att.get("referrer"):
+        fields.append("Referer: " + att["referrer"])
+    _mpv_cmd("set_property", "http-header-fields", fields)
+
+
+def _zoom_video_zoom(percent):
+    """Percent scale -> mpv video-zoom (log2 factor). 0% = 1.0 (off)."""
+    try:
+        pct = max(-20, min(100, int(round(float(percent)))))
+    except (TypeError, ValueError):
+        pct = 0
+    return round(math.log2(1.0 + pct / 100.0), 4)
+
+
+def _apply_zoom(percent):
+    _mpv_cmd("set_property", "video-zoom", _zoom_video_zoom(percent))
+
+
+def _scale_state(cid=""):
+    kind = STATE.link_kind if STATE.link_active else ""
+    live_id = STATE.live_channel_id if kind == "live" else ""
+    eff = IPTV.effective_zoom(live_id, live=True) if live_id else IPTV.get_global_zoom()
+    return {
+        "ok": True,
+        "globalZoom": IPTV.get_global_zoom(),
+        "channelZoom": IPTV.get_channel_zoom(live_id or cid),
+        "hasChannelOverride": IPTV.has_channel_zoom(live_id or cid),
+        "effectiveZoom": eff,
+        "activeKind": kind,
+        "activeId": live_id,
+    }
+
+
+def _scale_post(data):
+    action = str(data.get("action") or "set").strip()
+    target = str(data.get("target") or "global").strip().lower()
+    if target not in ("global", "channel"):
+        return {"ok": False, "error": "bad_target"}
+    cid = str(data.get("id") or "").strip()
+    if action == "reset":
+        res = IPTV.set_zoom(target, 0, cid)
+    elif action == "adjust":
+        delta = int(data.get("delta") or 0)
+        base = (IPTV.get_channel_zoom(cid) if target == "channel"
+                else IPTV.get_global_zoom())
+        res = IPTV.set_zoom(target, base + delta, cid)
+    else:
+        res = IPTV.set_zoom(target, data.get("percent"), cid)
+    if not res.get("ok"):
+        return res
+    applied = False
+    kind = STATE.link_kind if STATE.link_active else ""
+    if target == "global":
+        if kind in ("link", "movie", "web"):
+            _apply_zoom(IPTV.get_global_zoom())
+            applied = True
+        elif kind == "live" and STATE.live_channel_id \
+                and not IPTV.has_channel_zoom(STATE.live_channel_id):
+            _apply_zoom(IPTV.get_global_zoom())
+            applied = True
+    elif kind == "live" and (not cid or cid == STATE.live_channel_id):
+        _apply_zoom(IPTV.effective_zoom(STATE.live_channel_id, live=True))
+        applied = True
+    st = _scale_state()
+    st["applied"] = applied
+    return st
+
+
+def _live_props():
+    """Player properties for Live TV: small low-latency cache, fast zap,
+    hardware H.264 decode. Never inherits Watch / ambient props."""
+    _ambient_props_off()
+    _clear_audio_files()
+    _mpv_cmd("set_property", "pause", False)
+    _mpv_cmd("set_property", "speed", 1)
+    _set_loop(False)
+    _mpv_cmd("set_property", "demuxer-lavf-o", "")
+    _mpv_cmd("set_property", "demuxer-lavf-format", "")
+    _mpv_cmd("set_property", "cache", "yes")
+    _mpv_cmd("set_property", "cache-secs",
+             str(int(_watch_knob("liveCacheSecs", 20))))
+    _mpv_cmd("set_property", "demuxer-readahead-secs",
+             str(int(_watch_knob("liveReadAheadSecs", 15))))
+    _mpv_cmd("set_property", "demuxer-max-bytes",
+             "%dMiB" % int(_watch_knob("liveMaxBytesMiB", 48)))
+    _mpv_cmd("set_property", "demuxer-max-back-bytes", "8MiB")
+    _mpv_cmd("set_property", "cache-on-disk", "no")
+    _mpv_cmd("set_property", "cache-pause", "no")
+    _mpv_cmd("set_property", "cache-pause-initial", "no")
+    _mpv_cmd("set_property", "cache-pause-wait", "2")
+    _mpv_cmd("set_property", "hwdec", "v4l2m2m-copy")
+    _mpv_cmd("set_property", "vid", "auto")
+    _mpv_cmd("set_property", "aid", "auto")
+    _mpv_cmd("set_property", "sid", "auto")
+    _watch_lua_end()
+    _stats_cmd(False)
+
+
+def _expand_live_stream(st):
+    """One catalogue stream -> ordered playable URLs. HLS masters are
+    parsed: best variant for this Pi first, then lower variants, then
+    the master URL itself (mpv picks its own). Non-HLS = one URL."""
+    url = st.get("url") or ""
+    ua = st.get("user_agent") or ""
+    ref = st.get("referrer") or ""
+    quality = st.get("quality") or ""
+    out = []
+    seen = set()
+    if iptv.is_hls_url(url):
+        try:
+            variants = iptv.hls_variants(url, ua, ref, timeout=6)
+        except Exception:
+            variants = []
+        for v in variants[:4]:
+            if v.get("height"):
+                label = "%dp" % v["height"]
+            else:
+                label = (quality + " variant").strip()
+            if v["url"] not in seen:
+                seen.add(v["url"])
+                out.append({"url": v["url"], "user_agent": ua,
+                            "referrer": ref, "label": label})
+    if url and url not in seen:
+        out.append({"url": url, "user_agent": ua, "referrer": ref,
+                    "label": quality or "stream"})
+    return out
+
+
+def _live_try_attempt(att, gen):
+    """Load one URL into the ONE mpv and wait for a real picture time."""
+    if STATE.session_gen != gen:
+        return False, "superseded"
+    target = att["url"]
+    _set_http_headers(att)
+    t0 = time.monotonic()
+    ok = mpv_loadfile(target)
+    if not ok:
+        return False, "load_rejected"
+    matched = False
+    matched_at = 0.0
+    deadline = t0 + LIVE_TRY_SECONDS
+    while time.monotonic() < deadline:
+        if STATE.session_gen != gen:
+            return False, "superseded"
+        path = _mpv_get("path")
+        pos = _link_time_pos()
+        idle = _mpv_get("idle-active") is True
+        eof = _mpv_get("eof-reached") is True
+        now = time.monotonic()
+        if (isinstance(path, str) and path
+                and (path == target or path.startswith(target))):
+            if not matched:
+                matched = True
+                matched_at = now
+            # Require a live picture on the NEW file (not the old time-pos).
+            if not idle and not eof and pos is not None and (
+                    now - matched_at >= 0.6
+                    or (pos is not None and pos > 0.05 and not idle)):
+                codec = _mpv_get("video-codec") or ""
+                if any(tag in str(codec).lower() for tag in ("hevc", "h265")):
+                    # Pi 3B+ has no HEVC hardware decoder. Never commit a
+                    # software-decoded HEVC source that can saturate all 4
+                    # cores; _live_worker continues through H.264 variants.
+                    return False, "unsupported_hevc"
+                return True, str(codec)
+        elif not matched and idle and now - t0 > 1.5:
+            return False, "not_loaded"
+        elif matched and (idle or eof) and now - matched_at > 0.8:
+            return False, "stream_ended"
+        time.sleep(0.2)
+    return False, "timeout"
+
+
+def _codec_warning(codec):
+    c = (codec or "").lower()
+    if not c:
+        return ""
+    if "h264" in c or "avc" in c:
+        return ""
+    if "hevc" in c or "h265" in c:
+        return "This stream uses HEVC (H.265). The Pi is tested for H.264 only."
+    return "This stream uses %s. The Pi can play H.264 smoothly; other codecs may stutter." % codec
+
+
+def _switch_live_source(delta):
+    """Move to the previous or next source of the playing channel."""
+    if not getattr(STATE, "link_active", False) or getattr(STATE, "link_kind", "") != "live":
+        return {"ok": False, "error": "not_live"}
+    streams = list(getattr(STATE, "live_streams", []) or [])
+    if not streams:
+        return {"ok": False, "error": "no_streams"}
+    cur = int(getattr(STATE, "live_stream_idx", 0) or 0)
+    new = cur + int(delta)
+    if new < 0 or new >= len(streams):
+        return {"ok": False, "error": "out_of_range"}
+    gen = STATE.session_gen
+    name = STATE.link_title
+    with CAST_LOCK:
+        STATE.live_stream_idx = new - 1
+        STATE.live_urls_left = []
+        STATE.live_attempts = 0
+    threading.Thread(target=lambda: _live_recover(gen, name),
+                     daemon=True, name="live-source-switch").start()
+    return {"ok": True, "starting": True}
+
+
+def live_play(channel_id="", stream_url="", title="", stream_index=0):
+    """Start a Live TV channel (or raw stream URL) in the ONE mpv.
+    Network work runs on a worker thread; state goes out as iptv.state."""
+    channel_id = str(channel_id or "").strip()
+    stream_url = str(stream_url or "").strip()
+    if not channel_id and not stream_url:
+        return {"ok": False, "error": "missing_id"}
+    if channel_id and not stream_url:
+        ch = IPTV.channel(channel_id)
+        if not ch or not ch.get("streams"):
+            return {"ok": False, "error": "no_streams"}
+    try:
+        si = int(stream_index or 0)
+    except (TypeError, ValueError):
+        si = 0
+    threading.Thread(target=_live_worker,
+                     args=(channel_id, stream_url, title, si),
+                     daemon=True, name="live-start").start()
+    return {"ok": True, "starting": True}
+
+
+def _mpv_has_audio():
+    """True when mpv has a selected audio track (poll briefly: HLS audio
+    may appear a moment after the first video frame)."""
+    for _ in range(8):
+        try:
+            tl = _mpv_get("track-list")
+        except Exception:
+            tl = None
+        if isinstance(tl, list) and tl:
+            has_audio_track = any(
+                isinstance(t, dict) and t.get("type") == "audio" for t in tl)
+            if has_audio_track:
+                return True
+            # track-list is complete once non-empty; no audio track at all
+            if any(isinstance(t, dict) and t.get("type") == "video" for t in tl):
+                time.sleep(0.2)
+                continue
+        ac = _mpv_get("audio-codec")
+        if isinstance(ac, str) and ac and ac not in ("property unavailable", "no"):
+            return True
+        time.sleep(0.2)
+    return False
+
+
+def _live_commit(gen, channel_id, name, att, attempts, ai, si, codec, warning):
+    with CAST_LOCK:
+        if STATE.session_gen != gen:
+            return False
+        STATE.link_active = True
+        STATE.link_kind = "live"
+        STATE.link_title = name
+        STATE.link_skip = []
+        STATE.live_error = None
+        STATE.live_codec_warning = warning
+        STATE.live_urls_left = attempts[ai + 1:]
+        STATE.live_stream_idx = si
+        STATE.live_source_name = att.get("label", "") or ""
+        STATE.live_source_count = len(getattr(STATE, "live_streams", []) or [])
+        STATE.screen = "live"
+        STATE.phase = PHASE_PLAYBACK_ACTIVE
+        STATE.watch_started = True
+        STATE.watch_position = 0.0
+        STATE.link_duration = 0.0
+    if channel_id:
+        try:
+            IPTV.record_recent(channel_id, name)
+        except Exception:
+            pass
+        try:
+            IPTV.set_good_stream(channel_id, att.get("url", ""),
+                                 att.get("label", "") or "")
+        except Exception:
+            pass
+    log("live playing after %d attempt(s): %s [%s] codec=%s%s"
+        % (STATE.live_attempts, name, att.get("label", ""), codec or "?",
+           " WARN: " + warning if warning else ""))
+    show_osd_text(name, 4000)
+    _send_iptv_state("playing", title=name, quality=att.get("label", ""),
+                     codec=codec, codecWarning=warning,
+                     attempt=STATE.live_attempts,
+                     source=att.get("label", "") or "",
+                     sourceIndex=si,
+                     sourceCount=len(getattr(STATE, "live_streams", []) or []))
+    threading.Thread(target=_live_watcher, args=(gen, name),
+                     daemon=True, name="live-watch").start()
+    return True
+
+
+def _live_worker(channel_id, stream_url, title, stream_index=0, preferred_url=""):
+    try:
+        ch = IPTV.channel(channel_id) if channel_id else None
+        streams = list(ch.get("streams") or []) if ch else []
+        name = (title or (ch.get("name") if ch else "") or "Live TV").strip()
+        if stream_url:
+            streams.insert(0, {"url": stream_url, "user_agent": "",
+                               "referrer": "", "quality": "", "labels": []})
+        # Remembered best stream (audio + frames) goes first on auto play.
+        if (not stream_url and not stream_index and channel_id
+                and not preferred_url):
+            try:
+                pu, _ = IPTV.get_good_stream(channel_id)
+                preferred_url = pu or ""
+            except Exception:
+                preferred_url = ""
+        if preferred_url and not stream_url:
+            for i, st in enumerate(streams):
+                if str(st.get("url") or "") == preferred_url:
+                    streams.insert(0, streams.pop(i))
+                    break
+        if not streams:
+            _send_iptv_state("error", title=name, error="no_streams",
+                             message="This channel has no stream.")
+            return
+        if STATE.casting:
+            end_cast_session("live takeover")
+        if STATE.link_active:
+            stop_link_player()
+        with CAST_LOCK:
+            STATE.session_gen += 1
+            gen = STATE.session_gen
+            STATE.link_kind = "live"
+            STATE.link_active = False
+            STATE.link_title = name
+            STATE.live_channel_id = channel_id or ""
+            STATE.live_error = None
+            STATE.live_codec_warning = ""
+            STATE.live_streams = streams
+            STATE.live_stream_idx = 0
+            STATE.live_urls_left = []
+            STATE.live_attempts = 0
+            STATE.live_source_name = ""
+            STATE.live_source_count = len(streams)
+            STATE.phase = PHASE_PLAYBACK_STARTING
+            STATE.screen = "connecting"
+            _live_props()
+            _apply_zoom(IPTV.effective_zoom(channel_id, live=True))
+            _mpv_cmd("set_property", "http-header-fields", [])
+        _send_iptv_state("starting", title=name,
+                         sourceIndex=int(stream_index or 0),
+                         sourceCount=len(streams))
+        log("live start: %s (%d stream(s))" % (name, len(streams)))
+        total = 0
+        silent_fallback = None
+        rejected_hevc = False
+        start_si = 0
+        if stream_index:
+            try:
+                start_si = max(0, min(int(stream_index), len(streams) - 1))
+            except (TypeError, ValueError):
+                start_si = 0
+        for si, st in enumerate(streams[start_si:8], start=start_si):
+            if STATE.session_gen != gen:
+                return
+            attempts = _expand_live_stream(st)
+            if not attempts:
+                continue
+            with CAST_LOCK:
+                STATE.live_stream_idx = si
+            for ai, att in enumerate(attempts[:4]):
+                if STATE.session_gen != gen:
+                    return
+                if total >= LIVE_MAX_ATTEMPTS:
+                    break
+                total += 1
+                with CAST_LOCK:
+                    STATE.live_attempts = total
+                _send_iptv_state("starting", title=name, attempt=total,
+                                 quality=att.get("label", ""),
+                                 source=att.get("label", "") or "",
+                                 sourceIndex=si,
+                                 sourceCount=len(getattr(STATE, "live_streams", []) or []))
+                ok, codec = _live_try_attempt(att, gen)
+                if STATE.session_gen != gen:
+                    return
+                if not ok:
+                    if codec == "unsupported_hevc":
+                        rejected_hevc = True
+                    log("live attempt %d failed (%s): %s"
+                        % (total, codec, att.get("url", "")[:120]))
+                    continue
+                has_audio = _mpv_has_audio()
+                if not has_audio:
+                    # A TV channel with no sound is a bad stream; keep the
+                    # picture only as a last resort and try the next one.
+                    log("live attempt %d has no audio track, trying next: %s"
+                        % (total, att.get("url", "")[:120]))
+                    silent_fallback = (si, ai, att, attempts, codec)
+                    continue
+                warning = _codec_warning(codec)
+                _live_commit(gen, channel_id, name, att, attempts, ai, si,
+                             codec, warning)
+                return
+            if total >= LIVE_MAX_ATTEMPTS:
+                break
+        if silent_fallback and STATE.session_gen == gen:
+            si, ai, att, attempts, old_codec = silent_fallback
+            ok, codec = _live_try_attempt(att, gen)
+            if ok and STATE.session_gen == gen:
+                warning = ("This stream has no sound. The TV found no "
+                           "stream with sound for this channel.")
+                _live_commit(gen, channel_id, name, att, attempts, ai, si,
+                             codec or old_codec, warning)
+                return
+        with CAST_LOCK:
+            if STATE.session_gen != gen:
+                return
+            STATE.live_error = "unsupported_hevc" if rejected_hevc else "no_stream_worked"
+            STATE.link_kind = ""
+            to_idle("live failed")
+        log("live failed: %s (all %d attempts)" % (name, total))
+        error = "unsupported_hevc" if rejected_hevc else "no_stream_worked"
+        message = ("This channel only exposed HEVC/H.265 variants. Pi 3B+ has no "
+                   "HEVC hardware decoder; choose an H.264 stream if available."
+                   if rejected_hevc else
+                   "This channel did not play. All %d stream(s) failed." % total)
+        _send_iptv_state("error", title=name, error=error, message=message)
+    except Exception as exc:
+        log("live worker crashed:", exc)
+        _send_iptv_state("error", title=title or "Live TV", error="internal",
+                         message="The TV could not start this channel.")
+
+
+def _live_watcher(gen, name):
+    """Watchdog: a dead or frozen live stream moves to the next URL /
+    stream automatically. If nothing plays, return to idle honestly."""
+    last_pos = None
+    last_move = time.time()
+    stalled_polls = 0
+    while True:
+        time.sleep(1.0)
+        if (STATE.session_gen != gen or not STATE.link_active
+                or STATE.link_kind != "live"):
+            return
+        now = time.time()
+        pos = _link_time_pos()
+        dead = False
+        if _mpv_get("eof-reached") is True:
+            dead = True
+        elif pos is None and _mpv_get("core-idle") is True:
+            dead = True
+        elif pos is not None and last_pos is not None and abs(pos - last_pos) < 0.01:
+            if now - last_move > LIVE_STALL_SECONDS:
+                dead = True
+        if pos is not None and (last_pos is None or abs(pos - last_pos) >= 0.01):
+            last_pos = pos
+            last_move = now
+            stalled_polls = 0
+        elif _mpv_get("paused-for-cache") is True:
+            stalled_polls += 1
+            if stalled_polls >= LIVE_STALL_SECONDS:
+                dead = True
+        else:
+            stalled_polls = 0
+        if dead:
+            log("live stream stalled/ended: %s -> fallback" % name)
+            if not _live_recover(gen, name):
+                return
+            last_pos = None
+            last_move = time.time()
+            stalled_polls = 0
+
+
+def _live_recover(gen, name):
+    """Try remaining URLs of this stream, then later catalogue streams."""
+    while STATE.session_gen == gen and STATE.link_active:
+        att = None
+        st = None
+        with CAST_LOCK:
+            if STATE.live_urls_left:
+                att = STATE.live_urls_left.pop(0)
+            else:
+                STATE.live_stream_idx += 1
+                if (STATE.live_stream_idx >= len(STATE.live_streams)
+                        or STATE.live_attempts >= LIVE_MAX_ATTEMPTS + 8):
+                    break
+                st = STATE.live_streams[STATE.live_stream_idx]
+        if att is None and st is not None:
+            atts = _expand_live_stream(st)
+            if not atts:
+                continue
+            with CAST_LOCK:
+                STATE.live_urls_left = atts[1:]
+                att = atts[0]
+        if att is None:
+            continue
+        with CAST_LOCK:
+            STATE.live_attempts += 1
+            STATE.phase = PHASE_PLAYBACK_STARTING
+        _send_iptv_state("starting", title=name, attempt=STATE.live_attempts,
+                         quality=att.get("label", ""),
+                         source=att.get("label", "") or "",
+                         sourceIndex=getattr(STATE, "live_stream_idx", 0),
+                         sourceCount=len(getattr(STATE, "live_streams", []) or []))
+        ok, codec = _live_try_attempt(att, gen)
+        if ok and STATE.session_gen == gen:
+            warning = _codec_warning(codec)
+            with CAST_LOCK:
+                if STATE.session_gen != gen:
+                    return False
+                STATE.live_codec_warning = warning
+                STATE.live_source_name = att.get("label", "") or ""
+                STATE.phase = PHASE_PLAYBACK_ACTIVE
+                STATE.watch_started = True
+            try:
+                IPTV.set_good_stream(STATE.live_channel_id, att.get("url", ""),
+                                     att.get("label", "") or "")
+            except Exception:
+                pass
+            log("live recovered -> %s [%s] codec=%s"
+                % (name, att.get("label", ""), codec or "?"))
+            _send_iptv_state("playing", title=name, quality=att.get("label", ""),
+                             codec=codec, codecWarning=warning,
+                             attempt=STATE.live_attempts,
+                             source=att.get("label", "") or "",
+                             sourceIndex=getattr(STATE, "live_stream_idx", 0),
+                             sourceCount=len(getattr(STATE, "live_streams", []) or []))
+            return True
+    with CAST_LOCK:
+        if STATE.session_gen != gen:
+            return True  # superseded by a new start
+        STATE.live_error = "stream_lost"
+        STATE.link_active = False
+        STATE.link_kind = ""
+        to_idle("live stream lost")
+    log("live stopped: %s (no working fallback)" % name)
+    _send_iptv_state("error", title=name, error="stream_lost",
+                     message="The channel stopped and no backup stream worked.")
+    return False
+
+
+# ---- local movies
+
+def _media_root_file():
+    return os.path.join(iptv.default_data_dir(), "media_root.txt")
+
+def _media_root():
+    try:
+        p = open(_media_root_file()).read().strip()
+        if p and os.path.isdir(p):
+            return p
+    except OSError:
+        pass
+    return MEDIA_ROOT or iptv.media_dir()
+
+
+def _media_list(rel_dir=""):
+    root = os.path.realpath(_media_root())
+    try:
+        os.makedirs(root, exist_ok=True)
+    except OSError:
+        pass
+    rel_dir = (rel_dir or "").strip().strip("/")
+    target = os.path.realpath(os.path.join(root, rel_dir) if rel_dir else root)
+    if not (target == root or target.startswith(root + os.sep)):
+        return None
+    if not os.path.isdir(target):
+        return None
+    items = []
+    try:
+        names = sorted(os.listdir(target), key=lambda s: s.lower())
+    except OSError:
+        names = []
+    for name in names:
+        if name.startswith("."):
+            continue
+        full = os.path.join(target, name)
+        rel = os.path.relpath(full, root).replace(os.sep, "/")
+        if os.path.isdir(full):
+            items.append({"name": name, "path": rel, "isDir": True,
+                          "size": 0, "kind": "dir"})
+            continue
+        ext = os.path.splitext(name)[1].lower()
+        if ext in VIDEO_EXTS:
+            kind = "video"
+        elif ext in AUDIO_EXTS:
+            kind = "audio"
+        else:
+            continue
+        try:
+            size = os.path.getsize(full)
+        except OSError:
+            size = 0
+        items.append({"name": name, "path": rel, "isDir": False,
+                      "size": size, "kind": kind})
+    return {"root": _media_root(), "dir": rel_dir, "items": items}
+
+
+def _media_resolve(rel):
+    root = os.path.realpath(_media_root())
+    rel = (rel or "").strip().strip("/")
+    if not rel:
+        return None
+    target = os.path.realpath(os.path.join(root, rel))
+    if not target.startswith(root + os.sep) or not os.path.isfile(target):
+        return None
+    return target
+
+
+def _media_codec(path):
+    try:
+        p = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=codec_name", "-of", "csv=p=0", path],
+            capture_output=True, text=True, timeout=8)
+        lines = [x.strip().lower() for x in (p.stdout or "").splitlines() if x.strip()]
+        return lines[0] if lines else ""
+    except Exception:
+        return ""
+
+
+def media_play(rel):
+    target = _media_resolve(rel)
+    if not target:
+        return {"ok": False, "error": "not_found"}
+    name = os.path.basename(target)
+    threading.Thread(target=_media_worker,
+                     args=(target, name, str(rel).strip().strip("/")),
+                     daemon=True, name="media-start").start()
+    return {"ok": True, "starting": True, "title": name}
+
+
+def _media_worker(path, name, rel):
+    try:
+        if STATE.casting:
+            end_cast_session("media takeover")
+        if STATE.link_active:
+            stop_link_player()
+        codec = _media_codec(path)
+        with CAST_LOCK:
+            STATE.session_gen += 1
+            gen = STATE.session_gen
+            STATE.link_kind = "movie"
+            STATE.link_active = False
+            STATE.link_title = name
+            STATE.link_skip = []
+            STATE.live_channel_id = ""
+            STATE.live_error = None
+            STATE.live_codec_warning = ""
+            STATE.media_path = rel
+            STATE.media_title = name
+            STATE.phase = PHASE_PLAYBACK_STARTING
+            STATE.screen = "connecting"
+            STATE.link_duration = 0.0
+            STATE.watch_started = False
+            _live_props()
+            _apply_zoom(IPTV.get_global_zoom())
+            _mpv_cmd("set_property", "http-header-fields", [])
+            _mpv_cmd("set_property", "hwdec", "v4l2m2m-copy")
+            _mpv_cmd("set_property", "cache", "yes")
+            _mpv_cmd("set_property", "cache-secs",
+                     str(int(_watch_knob("mediaCacheSecs", 30))))
+            _mpv_cmd("set_property", "demuxer-readahead-secs",
+                     str(int(_watch_knob("mediaCacheSecs", 30))))
+            _mpv_cmd("set_property", "demuxer-max-bytes",
+                     "%dMiB" % int(_watch_knob("mediaMaxBytesMiB", 64)))
+            _mpv_cmd("set_property", "demuxer-max-back-bytes", "16MiB")
+            ok = mpv_loadfile(path)
+        if not ok:
+            _media_fail(gen, name, "The TV did not open this file.")
+            return
+        deadline = time.monotonic() + 15.0
+        pos = None
+        matched = False
+        matched_at = 0.0
+        while time.monotonic() < deadline:
+            if STATE.session_gen != gen:
+                return
+            cur_path = _mpv_get("path")
+            p_now = _link_time_pos()
+            now = time.monotonic()
+            if (isinstance(cur_path, str) and cur_path
+                    and (cur_path == path
+                         or os.path.realpath(cur_path) == os.path.realpath(path))):
+                if not matched:
+                    matched = True
+                    matched_at = now
+                if p_now is not None and (now - matched_at >= 0.6 or p_now > 0.05):
+                    pos = p_now
+                    break
+            time.sleep(0.2)
+        if pos is None:
+            _media_fail(gen, name, "This file did not start (unsupported codec or damaged file).")
+            return
+        time.sleep(0.2)
+        actual = str(_mpv_get("video-codec") or codec or "").lower()
+        warning = ""
+        if actual and not any(k in actual for k in ("h264", "avc", "hevc", "h265")):
+            warning = ("This file uses %s. The Pi can play H.264 smoothly; "
+                       "other codecs may stutter." % actual)
+        dur = _mpv_get("duration")
+        with CAST_LOCK:
+            if STATE.session_gen != gen:
+                return
+            STATE.link_active = True
+            STATE.link_kind = "movie"
+            STATE.link_title = name
+            STATE.link_duration = float(dur or 0) if isinstance(dur, (int, float)) else 0.0
+            STATE.watch_started = True
+            STATE.screen = "media"
+            STATE.phase = PHASE_PLAYBACK_ACTIVE
+        log("media playing: %s codec=%s%s" % (name, actual or "?",
+            " WARN: " + warning if warning else ""))
+        _send_media_state("playing", title=name, codecWarning=warning)
+        threading.Thread(target=_media_watcher, args=(gen, name),
+                         daemon=True, name="media-watch").start()
+    except Exception as exc:
+        log("media worker crashed:", exc)
+        _send_media_state("error", title=rel, error="internal",
+                          message="The TV could not play this file.")
+
+
+def _media_fail(gen, name, message):
+    with CAST_LOCK:
+        if STATE.session_gen != gen:
+            return
+        STATE.link_kind = ""
+        STATE.media_path = ""
+        to_idle("media failed")
+    log("media failed: %s" % name)
+    _send_media_state("error", title=name, error="no_stream_worked",
+                      message=message)
+
+
+def _media_watcher(gen, name):
+    seen_pos = False
+    while True:
+        time.sleep(1.0)
+        if (STATE.session_gen != gen or not STATE.link_active
+                or STATE.link_kind != "movie"):
+            return
+        pos = _link_time_pos()
+        dur = _mpv_get("duration")
+        if isinstance(dur, (int, float)):
+            STATE.link_duration = float(dur)
+        if pos is not None:
+            STATE.watch_position = float(pos)
+            seen_pos = True
+        ended = (_mpv_get("eof-reached") is True)
+        gone = (pos is None and seen_pos and _mpv_get("core-idle") is True)
+        if ended or gone:
+            with CAST_LOCK:
+                if STATE.session_gen != gen:
+                    return
+                STATE.link_active = False
+                STATE.link_kind = ""
+                STATE.media_path = ""
+                to_idle("media ended")
+            log("media ended: %s" % name)
+            _send_media_state("idle", title=name)
+            return
+
+
+# ---- website fallback (direct URL or page/embed scrape on the Pi)
+
+def _is_direct_media_url(url):
+    """True when a phone-handed URL is already a media stream, not a page."""
+    try:
+        path = (urllib.parse.urlsplit(str(url or "")).path or "").lower()
+    except Exception:
+        return False
+    if any(path.endswith(ext) for ext in iptv.DIRECT_EXTS):
+        return True
+    low = str(url or "").lower()
+    return ("videoplayback" in low or "mime=video" in low
+            or "mime=audio" in low)
+
+
+def _web_reresolve_job(url, pos, title, old_gen):
+    """Re-resolve a Pi-resolved page stream (expired token) and resume it."""
+    try:
+        res = iptv.web_resolve(url, timeout=45)
+        if STATE.session_gen != old_gen:
+            return
+        if not res.get("ok"):
+            log("web reresolve failed: %s" % (res.get("error") or "?"))
+            return
+        ok, err = start_link_player(
+            res["url"], res.get("audio_url"),
+            title or res.get("title") or url, res.get("vcodec", ""), None,
+            rung="", bitrate_bps=0, start_pos=pos, reresolve=True,
+            fast=True, referrer=res.get("referrer") or "")
+        if STATE.session_gen != old_gen + 1:
+            return
+        if ok:
+            with CAST_LOCK:
+                STATE.link_kind = "web"
+                STATE.link_source = url
+            log("web reresolve playing at %.1fs: %s" % (pos, title or url))
+        else:
+            log("web reresolve start failed: %s" % err)
+    except Exception as exc:
+        log("web reresolve crashed:", exc)
+
+
+def _web_start_job(url, send=None):
+    def reply(payload):
+        if send is not None:
+            try:
+                send(payload)
+            except Exception:
+                pass
+        else:
+            _ws_broadcast(payload)
+    try:
+        gen0 = STATE.session_gen
+        log("web resolve: %s" % url[:160])
+        res = iptv.web_resolve(url, timeout=45)
+        if STATE.session_gen != gen0:
+            log("web resolve superseded")
+            return
+        if not res.get("ok"):
+            msg = res.get("error") or "incompatible: this site is not supported"
+            log("web resolve failed: %s" % msg)
+            reply({"type": "session.state", "state": "error",
+                   "error": msg})
+            return
+        if STATE.casting:
+            end_cast_session("web takeover")
+        pre = STATE.session_gen
+        ok, err = start_link_player(
+            res["url"], res.get("audio_url"), res.get("title") or url,
+            res.get("vcodec", ""), None, rung="",
+            bitrate_bps=0, start_pos=0.0, reresolve=False, fast=True,
+            referrer=res.get("referrer") or "")
+        if STATE.session_gen != pre + 1:
+            log("web start superseded (gen)")
+            return
+        if ok:
+            with CAST_LOCK:
+                STATE.link_kind = "web"
+                STATE.link_source = url
+                STATE.watch_rung = ""
+                STATE.watch_reresolve_attempts = (
+                    3 if _is_direct_media_url(url) else 0)
+            reply({"type": "session.state", "state": "playing",
+                   "title": STATE.link_title})
+            _stats_cmd(True)
+            _send_watch_status()
+        else:
+            reply({"type": "session.state", "state": "error",
+                   "error": err or "web_unplayable"})
+    except Exception as exc:
+        log("web job crashed:", exc)
+        reply({"type": "session.state", "state": "error",
+               "error": "incompatible: the TV could not play this link"})
+
+
+# ---- TV remote via CEC (volume + full key whitelist)
+
+CEC_LOCK = threading.Lock()
+
+CEC_UI_CMDS = {
+    "input_select": "input-select",
+    "select_av_input": "select-av-input-function",
+    "up": "up",
+    "down": "down",
+    "left": "left",
+    "right": "right",
+    "select": "select",
+    "enter": "enter",
+    "exit": "back",
+    "root_menu": "device-root-menu",
+    "setup_menu": "device-setup-menu",
+    "electronic_program_guide": "electronic-program-guide",
+    "display_information": "display-information",
+    "channel_up": "channel-up",
+    "channel_down": "channel-down",
+    "previous_channel": "previous-channel",
+    "number_0": "number-0-or-number-10",
+    "number_1": "number-1",
+    "number_2": "number-2",
+    "number_3": "number-3",
+    "number_4": "number-4",
+    "number_5": "number-5",
+    "number_6": "number-6",
+    "number_7": "number-7",
+    "number_8": "number-8",
+    "number_9": "number-9",
+    "clear": "clear",
+    "play": "play",
+    "stop": "stop",
+    "pause": "pause",
+    "rewind": "rewind",
+    "fast_forward": "fast-forward",
+    "forward": "skip-forward",
+    "backward": "skip-backward",
+    "page_up": "page-up",
+    "page_down": "page-down",
+    "timer_programming": "timer-programming",
+    "help": "help",
+}
+
+
+def _cec_bin():
+    return shutil.which("cec-ctl")
+
+
+def _cec_available():
+    return os.path.exists(CEC_DEV) and _cec_bin() is not None
+
+
+def _cec_run(args, timeout=5):
+    if not _cec_available():
+        return 1, "cec unavailable"
+    try:
+        with CEC_LOCK:
+            p = subprocess.run([_cec_bin(), "-d", CEC_DEV] + list(args),
+                               capture_output=True, text=True, timeout=timeout)
+        return p.returncode, (p.stdout or "") + (p.stderr or "")
+    except Exception as exc:
+        return 1, str(exc)
+
+
+def _cec_status():
+    return {"available": _cec_available(), "device": CEC_DEV,
+            "note": ("TV volume uses the HDMI cable (CEC); if the TV does "
+                     "not answer, the TV player volume is used instead.")
+            if _cec_available() else "CEC is not available on this TV."}
+
+
+CEC_PLAYER_CMDS = {
+    "play": ("play", {}),
+    "pause": ("pause", {}),
+    "play_pause": ("toggle", {}),
+    "toggle": ("toggle", {}),
+    "stop": ("stop", {}),
+    "rewind": ("seek_back", {"delta": 10}),
+    "fast_forward": ("seek_forward", {"delta": 10}),
+    "forward": ("seek_forward", {"delta": 30}),
+    "backward": ("seek_back", {"delta": 30}),
+}
+
+
+def _cec_action(action):
+    if action == "status":
+        return _cec_status()
+    if action in CEC_PLAYER_CMDS and _current_kind() in (
+            "youtube", "link", "iptv", "cast", "audio"):
+        cmd_action, extra = CEC_PLAYER_CMDS[action]
+        res = _execute_remote_command(cmd_action, dict(extra))
+        ok = bool(res.get("ok"))
+        out = {"ok": ok, "method": "player" if ok else "none",
+               "cec": False, "action": action}
+        if ok and action in ("play", "pause", "play_pause", "toggle"):
+            paused = res.get("paused")
+            if paused is None:
+                paused = _mpv_get("pause") is True
+            out["paused"] = bool(paused)
+            out["message"] = "TV player paused" if paused else "TV player playing"
+        elif ok and action == "stop":
+            out["message"] = "TV player stopped"
+        elif ok:
+            out["message"] = "Skipped on TV player"
+        else:
+            out["message"] = ("That key is not available right now"
+                              if res.get("error") == "not_seekable"
+                              else "The TV player did not answer")
+        return out
+    if action == "volume_up":
+        rc, out = _cec_run(["--playback", "--to", "0",
+                            "--user-control-pressed", "ui-cmd=volume-up"])
+        if rc == 0 and "Not Acknowledged" not in out:
+            return {"ok": True, "method": "cec", "cec": True}
+        _mpv_cmd("add", "volume", 5)
+        return {"ok": True, "method": "mpv", "cec": False,
+                "message": "TV did not answer CEC; TV player volume +5"}
+    if action == "volume_down":
+        rc, out = _cec_run(["--playback", "--to", "0",
+                            "--user-control-pressed", "ui-cmd=volume-down"])
+        if rc == 0 and "Not Acknowledged" not in out:
+            return {"ok": True, "method": "cec", "cec": True}
+        _mpv_cmd("add", "volume", -5)
+        return {"ok": True, "method": "mpv", "cec": False,
+                "message": "TV did not answer CEC; TV player volume -5"}
+    if action == "mute":
+        rc, out = _cec_run(["--playback", "--to", "0",
+                            "--user-control-pressed", "ui-cmd=mute"])
+        if rc == 0 and "Not Acknowledged" not in out:
+            return {"ok": True, "method": "cec", "cec": True}
+        _mpv_cmd("cycle", "mute")
+        return {"ok": True, "method": "mpv", "cec": False,
+                "message": "TV did not answer CEC; TV player mute toggled"}
+    if action in ("tv_on", "power_on"):
+        rc, out = _cec_run(["--playback", "--to", "0", "--image-view-on"])
+        ok = rc == 0 and "Not Acknowledged" not in out
+        return {"ok": ok, "cec": ok, "method": "cec" if ok else "none",
+                "message": "TV wake sent" if ok else "TV did not answer CEC"}
+    if action in ("tv_off", "power_off"):
+        rc, out = _cec_run(["--playback", "--to", "0", "--standby"])
+        ok = rc == 0 and "Not Acknowledged" not in out
+        return {"ok": ok, "cec": ok, "method": "cec" if ok else "none",
+                "message": "TV standby sent" if ok else "TV did not answer CEC"}
+    ui_cmd = CEC_UI_CMDS.get(action)
+    if ui_cmd:
+        rc, out = _cec_run(["--playback", "--to", "0",
+                            "--user-control-pressed", "ui-cmd=" + ui_cmd,
+                            "--user-control-released"])
+        if rc == 0 and "Not Acknowledged" not in out:
+            return {"ok": True, "method": "cec", "cec": True}
+        return {"ok": False, "method": "none", "cec": False,
+                "message": "TV did not answer CEC"}
+    return {"ok": False, "error": "unknown_action", "action": action}
 
 
 def on_paired_change():
@@ -3367,8 +5945,13 @@ def _live_writer(gen, stop_evt, ts_mode, has_audio, synthetic_video=False):
         # synthesised on the audio RTP clock itself, so there is
         # no pipeline skew to compensate — the +350 ms screen-cast
         # delay would be false A/V skew and mpv paces/jumps to it.
+        delay_ms = STATE.audio_delay_ms
+        try:
+            delay_ms = float(STATE.settings.get("audioDelayMs", delay_ms))
+        except Exception:
+            pass
         muxer.a_delay90 = (0 if synthetic_video
-                           else int(STATE.audio_delay_ms * 90))
+                           else int(delay_ms * 90))
     t0 = time.monotonic()
     while STATE.session_gen == gen and not stop_evt.is_set():
         fd = _open_fifo_writer(path, gen)
@@ -3538,6 +6121,10 @@ def begin_rtsp_session(tracks, stop_evt):
     still + audio-add (audio-only). Caller holds CAST_LOCK."""
     STATE.session_gen += 1
     gen = STATE.session_gen
+    STATE.session_id = secrets.token_hex(6)
+    STATE.link_source = "rtsp"
+    STATE.link_thumb_url = ""
+    STATE.link_is_live = True
     STATE.live_queue = queue.Queue(maxsize=4096)
     STATE.live_started = False
     STATE.card_pushed_key = None
@@ -3568,9 +6155,13 @@ def begin_rtsp_session(tracks, stop_evt):
         # out retrying' loop). RTP frames queue meanwhile.
         def _audio_start(gen=gen):
             if STATE.session_gen == gen:
-                to_audio_png()
+                to_audio_png(gen)
         threading.Thread(target=_audio_start, daemon=True,
                          name="audio-start").start()
+    if STATE.session_gen == gen:
+        STATE.screen = "connecting"
+        STATE.phase = PHASE_PLAYBACK_STARTING
+    _broadcast_snapshot()
 
 
 class RtpDepacketizer:
@@ -3641,12 +6232,7 @@ def _maybe_request_idr():
         if now - _IDR_REQ_LAST[0] < 1.0:
             return
         _IDR_REQ_LAST[0] = now
-    sender = STATE.ws_sender if STATE is not None else None
-    if sender is not None:
-        try:
-            sender({"type": "request_idr"})
-        except Exception:
-            pass
+    _ws_broadcast({"type": "request_idr"})
 
 
 class H264Depacketizer:
@@ -3788,6 +6374,7 @@ def end_cast_session(reason, evt=None):
         if evt is not None and STATE.rtp_stop_evt is not evt:
             return  # superseded by a newer session
         evt_to_stop = evt or STATE.rtp_stop_evt
+        STATE.phase = PHASE_STOPPING
         STATE.casting = False
         STATE.rtp_stop_evt = None
         if evt_to_stop is not None:
@@ -3796,9 +6383,14 @@ def end_cast_session(reason, evt=None):
         STATE.video_active = False
         STATE.session_tracks = set()
         STATE.tracks_looping = set()
+        STATE.session_id = ""
         STATE.link_active = False
+        STATE.link_kind = ""
         STATE.link_skip = []
         STATE.link_title = ""
+        STATE.link_source = ""
+        STATE.link_thumb_url = ""
+        STATE.link_is_live = False
         to_idle("session end: %s" % reason)
         log("cast session ended (%s); audioFrames=%d videoFrames=%d"
             % (reason, STATE.audio_frames, STATE.video_frames))
@@ -3819,6 +6411,7 @@ def end_cast_session(reason, evt=None):
             except OSError:
                 pass
             log("RTSP conn closed (%s); phone will reconnect" % reason)
+    _broadcast_snapshot()
 
 
 def _lane_only_teardown(conn_tracks):
@@ -4137,6 +6730,7 @@ class RtspServer(threading.Thread):
                             # cleared inline (CAST_LOCK is non-reentrant);
                             # the ONE mpv just loadfiles the next screen.
                             STATE.link_active = False
+                            STATE.link_kind = ""
                             STATE.link_skip = []
                             STATE.link_title = ""
                             STATE.casting = True
@@ -4271,14 +6865,668 @@ def install_lua_script():
         log("lua script install failed:", exc)
 
 
-def forward_media_key(key):
-    sender = STATE.ws_sender if STATE else None
-    log("TV-side remote key:", key, "-> phone" if sender else "(no phone connected)")
-    if sender:
+def _mem_available_mb():
+    try:
+        with open("/proc/meminfo", "r") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) / 1024.0
+    except OSError:
+        pass
+    return None
+
+
+def _system_clean_memory():
+    """Release only unused memory (page cache) via the root helper.
+    Running apps and playback stay untouched. Returns {ok, message}."""
+    before = _mem_available_mb()
+    ok = False
+    err = ""
+    try:
+        r = subprocess.run(
+            ["sudo", "-n", "/usr/local/sbin/castpanel-clean-memory"],
+            capture_output=True, text=True, timeout=15)
+        ok = r.returncode == 0
+        if not ok:
+            err = (r.stderr or r.stdout or "").strip().replace(chr(10), " ")[:160]
+    except Exception as exc:
+        err = str(exc)[:160]
+    after = _mem_available_mb()
+    if not ok:
+        msg = "Clean failed" + (": " + err if err else "")
+        log("clean memory failed:", err)
+        return {"ok": False, "message": msg}
+    if before is not None and after is not None:
+        delta = after - before
+        msg = "Cleaned unused memory · %.0f MB free now (%+.0f MB)" % (after, delta)
+    else:
+        msg = "Cleaned unused memory"
+    log(msg)
+    return {"ok": True, "message": msg}
+
+
+def _system_reboot():
+    try:
+        r = subprocess.run(
+            ["sudo", "-n", "/usr/local/sbin/castpanel-reboot"],
+            capture_output=True, timeout=15)
+        if r.returncode != 0:
+            log("reboot helper failed rc=%s" % r.returncode)
+    except Exception as exc:
+        log("reboot helper failed:", exc)
+
+
+def _system_poweroff():
+    try:
+        r = subprocess.run(
+            ["sudo", "-n", "/usr/local/sbin/castpanel-poweroff"],
+            capture_output=True, timeout=15)
+        if r.returncode != 0:
+            log("poweroff helper failed rc=%s" % r.returncode)
+    except Exception as exc:
+        log("poweroff helper failed:", exc)
+
+
+# ---------------------------------------------------------------- Bluetooth audio
+
+BT_LOCK = threading.Lock()
+BT_ROUTE_LOCK = threading.Lock()
+BT_JOBS = queue.Queue()
+BT_INFO_CACHE = {}       # mac -> (timestamp, info dict)
+BT_LAST_REFRESH = 0.0
+
+
+def _bt_cmd(args, timeout=12):
+    """Run bluetoothctl as the cast user (BlueZ D-Bus policy allows it)."""
+    env = dict(os.environ)
+    env["LC_ALL"] = "C"
+    try:
+        r = subprocess.run(["/usr/bin/bluetoothctl"] + list(args),
+                           capture_output=True, text=True, timeout=timeout, env=env)
+        out = (r.stdout or "") + (r.stderr or "")
+        return r.returncode, re.sub(r"\x1b\[[0-9;]*m", "", out)
+    except subprocess.TimeoutExpired:
+        return 124, "timeout"
+    except Exception as exc:
+        return 1, str(exc)
+
+
+def _bt_root(action):
+    """Start/stop bluetoothd + bluealsa through the root helper."""
+    try:
+        r = subprocess.run(["sudo", "-n", "/usr/local/sbin/castpanel-bt", action],
+                           capture_output=True, text=True, timeout=20)
+        if r.returncode != 0:
+            log("bt helper %s failed rc=%s %s" % (
+                action, r.returncode, (r.stderr or r.stdout or "").strip()[:120]))
+        return r.returncode == 0
+    except Exception as exc:
+        log("bt helper %s failed:" % action, exc)
+        return False
+
+
+def _bt_parse_info(text):
+    info = {"paired": False, "trusted": False, "connected": False,
+            "name": "", "alias": "", "icon": "", "class": "",
+            "uuids": [], "battery": None}
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith("Name: "):
+            info["name"] = line[6:].strip()
+        elif line.startswith("Alias: "):
+            info["alias"] = line[7:].strip()
+        elif line.startswith("Paired: "):
+            info["paired"] = line[8:].strip().lower() == "yes"
+        elif line.startswith("Trusted: "):
+            info["trusted"] = line[9:].strip().lower() == "yes"
+        elif line.startswith("Connected: "):
+            info["connected"] = line[11:].strip().lower() == "yes"
+        elif line.startswith("Icon: "):
+            info["icon"] = line[6:].strip()
+        elif line.startswith("Class: "):
+            info["class"] = line[7:].strip()
+        elif line.startswith("UUID: "):
+            info["uuids"].append(line[6:].strip())
+        elif line.startswith("Battery Percentage:"):
+            m = re.search(r"\((\d+)\)", line)
+            if m:
+                info["battery"] = int(m.group(1))
+    return info
+
+
+def _bt_info(mac, timeout=6):
+    rc, out = _bt_cmd(["info", mac], timeout=timeout)
+    if "not available" in out.lower():
+        return None
+    return _bt_parse_info(out)
+
+
+def _bt_is_audio(info):
+    if not info:
+        return False
+    if info.get("icon") == "audio-card":
+        return True
+    for u in info.get("uuids", []):
+        ul = u.lower()
+        if any(x in ul for x in ("0000110b", "00001108", "0000111e", "00001112")):
+            return True
+    m = re.search(r"0x([0-9a-fA-F]+)", info.get("class", ""))
+    if m:
         try:
-            sender({"type": "media_key", "key": key})
-        except Exception as exc:  # stale socket
-            log("media_key forward failed:", exc)
+            if ((int(m.group(1), 16) >> 8) & 0x1F) == 0x04:
+                return True
+        except ValueError:
+            pass
+    return False
+
+
+def _bt_refresh_devices(force_info=False):
+    global BT_LAST_REFRESH
+    if not STATE.bt_enabled:
+        with BT_LOCK:
+            STATE.bt_devices = []
+        return []
+    now = time.time()
+    if not force_info and (now - BT_LAST_REFRESH) < BT_REFRESH_MIN_SEC:
+        with BT_LOCK:
+            return list(STATE.bt_devices)
+    BT_LAST_REFRESH = now
+    _, out = _bt_cmd(["devices"], timeout=6)
+    seen = []
+    for line in out.splitlines():
+        line = line.strip()
+        if not line.startswith("Device "):
+            continue
+        parts = line.split(" ", 2)
+        if len(parts) < 3:
+            continue
+        mac = parts[1].upper()
+        if not re.match(r"^[0-9A-F]{2}(:[0-9A-F]{2}){5}$", mac):
+            continue
+        seen.append((mac, parts[2].strip()))
+    _, pout = _bt_cmd(["devices", "Paired"], timeout=6)
+    paired = set()
+    for line in pout.splitlines():
+        p = line.strip().split(" ", 2)
+        if len(p) >= 2 and p[0] == "Device":
+            paired.add(p[1].upper())
+    _, cout = _bt_cmd(["devices", "Connected"], timeout=6)
+    connected = set()
+    for line in cout.splitlines():
+        p = line.strip().split(" ", 2)
+        if len(p) >= 2 and p[0] == "Device":
+            connected.add(p[1].upper())
+    devices = []
+    for mac, name in seen:
+        cached = BT_INFO_CACHE.get(mac)
+        need = force_info or cached is None or (now - cached[0]) > BT_DEVICE_INFO_TTL
+        if need:
+            info = _bt_info(mac, timeout=4) or {}
+            BT_INFO_CACHE[mac] = (now, info)
+        else:
+            info = cached[1]
+        is_paired = mac in paired or bool(info.get("paired"))
+        is_conn = mac in connected or bool(info.get("connected"))
+        if not (is_paired or is_conn or _bt_is_audio(info)):
+            continue
+        nm = info.get("alias") or info.get("name") or name or mac
+        devices.append({"address": mac, "name": nm,
+                        "paired": is_paired, "connected": is_conn})
+    devices.sort(key=lambda d: (not d["connected"], not d["paired"], d["name"].lower()))
+    with BT_LOCK:
+        STATE.bt_devices = devices
+    return devices
+
+
+def _bt_adapter_refresh():
+    _, out = _bt_cmd(["show"], timeout=5)
+    present = "Controller " in out
+    powered = "Powered: yes" in out
+    address = ""
+    name = ""
+    m = re.search(r"Controller ([0-9A-F:]{17})", out)
+    if m:
+        address = m.group(1)
+    m = re.search(r"^\s*Alias:\s*(.+)$", out, re.M)
+    if m:
+        name = m.group(1).strip()
+    adapter = {"present": present, "powered": powered,
+               "name": name, "address": address}
+    with BT_LOCK:
+        STATE.bt_adapter = adapter
+    return adapter
+
+
+def _bt_save_settings():
+    try:
+        data = load_json(SETTINGS_PATH, {})
+        if not isinstance(data, dict):
+            data = {}
+        data["bluetoothEnabled"] = bool(STATE.bt_enabled)
+        data["bluetoothLastAddress"] = STATE.bt_last_mac or ""
+        save_json(SETTINGS_PATH, data)
+        STATE.settings = data
+    except Exception as exc:
+        log("bt settings save failed:", exc)
+
+
+def _bt_audio_device_for(mac):
+    return BT_AO_PREFIX + mac + ",PROFILE=a2dp"
+
+
+def _bt_set_route(want_bt):
+    """Switch the ONE mpv audio device (never both outputs at once)."""
+    with BT_LOCK:
+        mac = STATE.bt_connected_mac
+    target = _bt_audio_device_for(mac) if (want_bt and mac) else BT_TV_DEVICE
+    with BT_ROUTE_LOCK:
+        cur = _mpv_get("audio-device")
+        if cur != target:
+            _mpv_cmd("set_property", "audio-device", target)
+            cur = _mpv_get("audio-device")
+            if cur != target:
+                log("bt route set failed: want=%s got=%s" % (target, cur))
+                return False
+        with BT_LOCK:
+            STATE.bt_audio_device = target
+            STATE.bt_route = "bt" if target != BT_TV_DEVICE else "tv"
+    return True
+
+
+def _bt_status():
+    with BT_LOCK:
+        return {
+            "enabled": bool(STATE.bt_enabled),
+            "busy": STATE.bt_busy,
+            "scanning": bool(STATE.bt_scanning),
+            "error": STATE.bt_error,
+            "route": STATE.bt_route,
+            "audioDevice": STATE.bt_audio_device,
+            "connected": STATE.bt_connected_mac,
+            "battery": STATE.bt_battery,
+            "adapter": dict(STATE.bt_adapter),
+            "devices": list(STATE.bt_devices),
+        }
+
+
+def _bt_health_summary():
+    with BT_LOCK:
+        return {"enabled": bool(STATE.bt_enabled),
+                "connected": STATE.bt_connected_mac,
+                "route": STATE.bt_route, "battery": STATE.bt_battery,
+                "busy": STATE.bt_busy, "error": STATE.bt_error}
+
+
+def _bt_enqueue(job, *args):
+    BT_JOBS.put((job,) + args)
+
+
+def _bt_pcm_ready(mac):
+    try:
+        r = subprocess.run(["/usr/bin/bluealsa-cli", "list-pcms"],
+                           capture_output=True, text=True, timeout=4)
+        out = (r.stdout or "").lower()
+        m = mac.lower()
+        return (m in out) or (m.replace(":", "_") in out)
+    except Exception:
+        return False
+
+
+def _bt_scan_stop():
+    with BT_LOCK:
+        was = STATE.bt_scanning
+        STATE.bt_scanning = False
+    if was:
+        _bt_cmd(["scan", "off"], timeout=4)
+
+
+def _bt_scan_thread():
+    try:
+        env = dict(os.environ)
+        env["LC_ALL"] = "C"
+        p = subprocess.Popen(
+            ["/usr/bin/bluetoothctl", "--timeout", str(BT_SCAN_SECONDS), "scan", "on"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+        t0 = time.time()
+        while p.poll() is None and time.time() - t0 < BT_SCAN_SECONDS + 4:
+            try:
+                _bt_refresh_devices(force_info=False)
+            except Exception:
+                pass
+            time.sleep(2.0)
+        if p.poll() is None:
+            p.kill()
+        try:
+            _bt_cmd(["scan", "off"], timeout=4)
+        except Exception:
+            pass
+        _bt_refresh_devices(force_info=True)
+    except Exception as exc:
+        log("bt scan failed:", exc)
+    finally:
+        with BT_LOCK:
+            STATE.bt_scanning = False
+
+
+def _bt_scan_start():
+    with BT_LOCK:
+        if STATE.bt_scanning:
+            return
+        STATE.bt_scanning = True
+        STATE.bt_error = None
+    threading.Thread(target=_bt_scan_thread, daemon=True, name="bt-scan").start()
+
+
+def _bt_start_stack():
+    with BT_LOCK:
+        STATE.bt_busy = "starting"
+        STATE.bt_error = None
+    try:
+        _bt_root("start")
+        ok = False
+        for _ in range(12):
+            _, out = _bt_cmd(["list"], timeout=5)
+            if "Controller " in out:
+                ok = True
+                break
+            time.sleep(0.5)
+        if not ok:
+            with BT_LOCK:
+                STATE.bt_error = "Bluetooth adapter did not start."
+            return
+        _bt_cmd(["power", "on"], timeout=8)
+        _bt_adapter_refresh()
+        _bt_refresh_devices(force_info=False)
+        mac = STATE.bt_last_mac
+        if mac:
+            info = _bt_info(mac, timeout=5)
+            if info and info.get("paired"):
+                _bt_connect(mac, manual=False)
+            else:
+                with BT_LOCK:
+                    STATE.bt_last_mac = ""
+                _bt_save_settings()
+                _bt_set_route(False)
+        else:
+            _bt_set_route(False)
+    finally:
+        with BT_LOCK:
+            if STATE.bt_busy == "starting":
+                STATE.bt_busy = None
+
+
+def _bt_stop_stack():
+    with BT_LOCK:
+        STATE.bt_busy = "stopping"
+        STATE.bt_error = None
+        mac = STATE.bt_connected_mac
+    try:
+        _bt_scan_stop()
+        if mac:
+            _bt_cmd(["disconnect", mac], timeout=8)
+        with BT_LOCK:
+            STATE.bt_connected_mac = None
+            STATE.bt_battery = None
+            STATE.bt_route = "tv"
+            STATE.bt_devices = []
+        _bt_set_route(False)
+        _bt_root("stop")
+        with BT_LOCK:
+            STATE.bt_adapter = {"present": False, "powered": False,
+                                "name": "", "address": ""}
+    finally:
+        with BT_LOCK:
+            if STATE.bt_busy == "stopping":
+                STATE.bt_busy = None
+
+
+def _bt_pair(mac):
+    mac = mac.upper()
+    if not STATE.bt_enabled:
+        with BT_LOCK:
+            STATE.bt_error = "Turn on Bluetooth audio first."
+        return
+    if _bt_info(mac, timeout=5) is None:
+        with BT_LOCK:
+            STATE.bt_error = "Headphones not found. Scan again and keep them near the TV."
+        return
+    with BT_LOCK:
+        STATE.bt_busy = "pairing"
+        STATE.bt_error = None
+    try:
+        _bt_scan_stop()
+        _, out = _bt_cmd(["--agent", "NoInputNoOutput", "--timeout", "20",
+                          "pair", mac], timeout=25)
+        low = out.lower()
+        if ("pairing successful" not in low and "alreadyexists" not in low
+                and "already paired" not in low):
+            msg = "Pairing failed. Put the headphones in pairing mode and try again."
+            if "authenticationfailed" in low or "authentication failed" in low:
+                msg = "Pairing failed: the headphones rejected the connection."
+            elif "not available" in low:
+                msg = "Headphones not found. Scan again and keep them near the TV."
+            with BT_LOCK:
+                STATE.bt_error = msg
+            log("bt pair failed:", out.strip().replace(chr(10), " ")[:200])
+            return
+        _bt_cmd(["trust", mac], timeout=8)
+        _bt_refresh_devices(force_info=True)
+        _bt_connect(mac, manual=True)
+    finally:
+        with BT_LOCK:
+            if STATE.bt_busy == "pairing":
+                STATE.bt_busy = None
+
+
+def _bt_connect(mac, manual=True):
+    mac = mac.upper()
+    if not STATE.bt_enabled:
+        with BT_LOCK:
+            STATE.bt_error = "Turn on Bluetooth audio first."
+        return False
+    with BT_LOCK:
+        STATE.bt_busy = "connecting"
+        STATE.bt_error = None
+        old = STATE.bt_connected_mac
+    ok = False
+    try:
+        if old and old != mac:
+            _bt_cmd(["disconnect", old], timeout=8)
+        _bt_cmd(["power", "on"], timeout=8)
+        _, out = _bt_cmd(["connect", mac], timeout=25)
+        info = _bt_info(mac, timeout=6)
+        if (info and info.get("connected")) or "already connected" in out.lower():
+            ok = True
+        else:
+            with BT_LOCK:
+                STATE.bt_error = ("Could not connect. Turn the headphones on and "
+                                  "keep them near the TV.")
+            log("bt connect failed:", out.strip().replace(chr(10), " ")[:200])
+        if ok:
+            if info and not info.get("trusted"):
+                _bt_cmd(["trust", mac], timeout=6)
+            with BT_LOCK:
+                STATE.bt_connected_mac = mac
+                STATE.bt_battery = info.get("battery") if info else None
+                STATE.bt_last_mac = mac
+            _bt_save_settings()
+            for _ in range(8):
+                if _bt_pcm_ready(mac):
+                    break
+                time.sleep(0.5)
+            _bt_set_route(True)
+            _bt_refresh_devices(force_info=True)
+            log("bt connected %s -> audio route %s" % (mac, STATE.bt_audio_device))
+    finally:
+        with BT_LOCK:
+            if STATE.bt_busy == "connecting":
+                STATE.bt_busy = None
+    return ok
+
+
+def _bt_disconnect(mac):
+    with BT_LOCK:
+        mac = (mac or STATE.bt_connected_mac or "").upper()
+    if not mac:
+        return
+    with BT_LOCK:
+        STATE.bt_busy = "disconnecting"
+        STATE.bt_error = None
+    try:
+        _bt_cmd(["disconnect", mac], timeout=10)
+        with BT_LOCK:
+            if STATE.bt_connected_mac == mac:
+                STATE.bt_connected_mac = None
+                STATE.bt_battery = None
+            STATE.bt_last_mac = ""  # explicit disconnect: stay on TV
+        _bt_save_settings()
+        _bt_set_route(False)
+        _bt_refresh_devices(force_info=True)
+    finally:
+        with BT_LOCK:
+            STATE.bt_busy = None
+
+
+def _bt_forget(mac):
+    mac = mac.upper()
+    with BT_LOCK:
+        STATE.bt_busy = "removing"
+        STATE.bt_error = None
+        was_connected = STATE.bt_connected_mac == mac
+    try:
+        if was_connected:
+            _bt_cmd(["disconnect", mac], timeout=8)
+        _bt_cmd(["remove", mac], timeout=8)
+        with BT_LOCK:
+            if STATE.bt_connected_mac == mac:
+                STATE.bt_connected_mac = None
+                STATE.bt_battery = None
+            if STATE.bt_last_mac == mac:
+                STATE.bt_last_mac = ""
+        BT_INFO_CACHE.pop(mac, None)
+        _bt_save_settings()
+        if was_connected:
+            _bt_set_route(False)
+        _bt_refresh_devices(force_info=True)
+    finally:
+        with BT_LOCK:
+            STATE.bt_busy = None
+
+
+def _bt_handle_job(job):
+    name = job[0]
+    if name == "init":
+        if STATE.bt_enabled:
+            _bt_start_stack()
+        else:
+            _bt_stop_stack()
+    elif name == "enable":
+        on = bool(job[1])
+        if on:
+            _bt_start_stack()
+        else:
+            _bt_stop_stack()
+    elif name == "scan":
+        if bool(job[1]) and STATE.bt_enabled:
+            _bt_scan_start()
+        else:
+            _bt_scan_stop()
+    elif name == "pair":
+        _bt_pair(job[1])
+    elif name == "connect":
+        _bt_connect(job[1], manual=True)
+    elif name == "disconnect":
+        _bt_disconnect(job[1])
+    elif name == "reconnect":
+        _bt_disconnect(job[1])
+        _bt_connect(job[1], manual=True)
+    elif name == "forget":
+        _bt_forget(job[1])
+    elif name == "autoconnect":
+        if (STATE.bt_enabled and STATE.bt_last_mac
+                and not STATE.bt_connected_mac and not STATE.bt_busy):
+            _bt_connect(STATE.bt_last_mac, manual=False)
+    elif name == "power_on":
+        _bt_cmd(["power", "on"], timeout=8)
+
+
+def _bt_worker_loop():
+    while True:
+        job = BT_JOBS.get()
+        try:
+            _bt_handle_job(job)
+        except Exception as exc:
+            log("bt job failed:", job, exc)
+            with BT_LOCK:
+                STATE.bt_busy = None
+                STATE.bt_error = "Bluetooth action failed."
+        finally:
+            BT_JOBS.task_done()
+
+
+def _bt_watch_loop():
+    """Low-rate reconcile: disconnect detection, battery, auto-reconnect,
+    adapter power and mpv audio-device (mpv restart resets it to HDMI)."""
+    last_battery = 0.0
+    last_adapter = 0.0
+    last_route = 0.0
+    last_auto = 0.0
+    while True:
+        time.sleep(1.5)
+        try:
+            if not STATE.bt_enabled:
+                continue
+            with BT_LOCK:
+                busy = STATE.bt_busy
+                mac = STATE.bt_connected_mac
+                last_mac = STATE.bt_last_mac
+            if busy:
+                continue
+            now = time.time()
+            if mac:
+                info = _bt_info(mac, timeout=4)
+                if info is None or not info.get("connected"):
+                    with BT_LOCK:
+                        if STATE.bt_connected_mac == mac:
+                            STATE.bt_connected_mac = None
+                            STATE.bt_battery = None
+                    log("bt disconnected: %s -> audio back to TV" % mac)
+                    _bt_set_route(False)
+                    _bt_refresh_devices(force_info=False)
+                else:
+                    if now - last_battery >= 10.0:
+                        last_battery = now
+                        with BT_LOCK:
+                            STATE.bt_battery = info.get("battery")
+                    if now - last_route >= 4.0:
+                        last_route = now
+                        if _mpv_get("audio-device") != _bt_audio_device_for(mac):
+                            _bt_set_route(True)
+            else:
+                if now - last_adapter >= 6.0:
+                    last_adapter = now
+                    ad = _bt_adapter_refresh()
+                    if ad.get("present") and not ad.get("powered"):
+                        _bt_enqueue("power_on")
+                if last_mac and now - last_auto >= 12.0:
+                    last_auto = now
+                    info = _bt_info(last_mac, timeout=4)
+                    if info and info.get("paired"):
+                        _bt_enqueue("autoconnect")
+                if now - last_route >= 6.0:
+                    last_route = now
+                    if _mpv_get("audio-device") != BT_TV_DEVICE:
+                        _bt_set_route(False)
+        except Exception as exc:
+            log("bt watch error:", exc)
+
+
+def forward_media_key(key):
+    n = (STATE.ws_clients.count() if STATE else 0)
+    log("TV-side remote key:", key, "-> %d phone(s)" % n
+        if n else "(no phone connected)")
+    if n:
+        _ws_broadcast({"type": "media_key", "key": key})
 
 
 def remote_keys_loop():
@@ -4373,8 +7621,15 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
+        parsed = urllib.parse.urlsplit(self.path)
+        if parsed.path in ("/iptv", "/iptv/status", "/iptv/catalogue",
+                           "/iptv/channel", "/media", "/cec", "/scale"):
+            self._live_tv_get(parsed)
+            return
         if self.path == "/control":
             self.serve_ws()
+        elif parsed.path == "/state":
+            self._json(200, _build_state_snapshot())
         elif self.path == "/health":
             self._json(200, {
                 "ok": True, "service": "castpanel-receiverd",
@@ -4383,15 +7638,72 @@ class Handler(BaseHTTPRequestHandler):
                 "rtspPort": STATE.rtp_port, "audioFrames": STATE.audio_frames,
                 "videoFrames": STATE.video_frames, "videoActive": STATE.video_active,
                 "linkActive": STATE.link_active, "linkTitle": STATE.link_title,
+                "linkKind": STATE.link_kind,
+                "liveChannelId": STATE.live_channel_id,
+                "liveCodecWarning": STATE.live_codec_warning,
                 "media": STATE.session_media, "screen": STATE.screen,
+                "phase": STATE.phase,
                 "mpvPid": STATE.mpv_pid, "rtp": STATE.rtp_stats,
                 "ambientEnabled": STATE.ambient_enabled,
                 "ambientPhotos": len(_ambient_photos()),
+                "bluetooth": _bt_health_summary(),
                 "piTempC": _pi_temp_c(),
                 "piStats": _pi_stats(),
             })
+        elif self.path == "/led":
+            try:
+                import led
+                self._json(200, led.status())
+            except Exception as e:
+                self._json(500, {"error": str(e)})
         elif self.path == "/ambient":
             self._json(200, _ambient_status())
+        elif parsed.path == "/ambient/photos":
+            album = urllib.parse.parse_qs(parsed.query).get("album", [""])[0]
+            self._json(200, _ambient_album_photos(album))
+        elif parsed.path == "/ambient/photo.jpg":
+            query = urllib.parse.parse_qs(parsed.query)
+            data = _ambient_photo_thumbnail(
+                query.get("album", [""])[0], query.get("id", [""])[0])
+            if data:
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            else:
+                self._json(404, {"error": "photo_not_found"})
+        elif parsed.path == "/ambient/photo-full.jpg":
+            query = urllib.parse.parse_qs(parsed.query)
+            data = _ambient_photo_bytes(query.get("album", [""])[0],
+                                        query.get("id", [""])[0])
+            if data and len(data) <= 25 * 1024 * 1024:
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            else:
+                self._json(404, {"error": "photo_not_found"})
+        elif self.path == "/bluetooth":
+            try:
+                _bt_refresh_devices(force_info=False)
+            except Exception:
+                pass
+            self._json(200, _bt_status())
+        elif self.path == "/screen.jpg":
+            data = _screen_preview_jpeg()
+            if not data:
+                self._json(503, {"error": "preview_unavailable"})
+            else:
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
         elif self.path == "/":
             body = ("<h1>%s</h1><p>CastPanel receiverd running.</p>" % STATE.name).encode()
             self.send_response(200)
@@ -4403,8 +7715,63 @@ class Handler(BaseHTTPRequestHandler):
             self._json(404, {"error": "not_found"})
 
     def do_POST(self):
-        if self.path == "/ambient":
+        parsed = urllib.parse.urlsplit(self.path)
+        if parsed.path in ("/iptv", "/media", "/cec", "/scale"):
+            self._live_tv_post(parsed)
+            return
+        if self.path == "/led":
+            try:
+                import json as _j
+                length = int(self.headers.get("Content-Length") or 0)
+                data = _j.loads(self.rfile.read(length) or b"{}")
+            except Exception:
+                self._json(400, {"error": "bad_request"})
+                return
+            try:
+                import led
+                self._json(200, led.post_action(data))
+            except Exception as e:
+                self._json(400, {"error": str(e)})
+            return
+        if parsed.path == "/ambient/photo/delete":
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                data = json.loads(self.rfile.read(length) or b"{}")
+            except (ValueError, TypeError):
+                self._json(400, {"ok": False, "error": "bad_request"})
+                return
+            link = str(data.get("link") or data.get("album") or "")
+            ids = data.get("ids")
+            if ids is None and data.get("id") is not None:
+                ids = [data.get("id")]
+            if not link or not isinstance(ids, list) or not ids:
+                self._json(400, {"ok": False, "error": "bad_request",
+                                 "deleted": 0, "failed": ids or []})
+                return
+            res = _ambient_delete_photos(link, ids)
+            if res.get("error") == "unknown_album":
+                self._json(404, res)
+            elif not res.get("ok"):
+                self._json(400, res)
+            else:
+                self._json(200, res)
+            return
+        if parsed.path == "/ambient":
             self._ambient_post()
+            return
+        if parsed.path == "/remote":
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                data = json.loads(self.rfile.read(length) or b"{}")
+            except (ValueError, TypeError):
+                self._json(400, {"ok": False, "error": "bad_request"})
+                return
+            action = str(data.get("action") or data.get("command") or "")
+            ack = _execute_remote_command(action, data)
+            self._json(200 if ack.get("ok") else 400, ack)
+            return
+        if self.path == "/bluetooth":
+            self._bluetooth_post()
             return
         if self.path != "/pair":
             self._json(404, {"error": "not_found"})
@@ -4480,26 +7847,377 @@ class Handler(BaseHTTPRequestHandler):
             if urls:
                 STATE.ambient_enabled = True  # picking albums plays them
             _ambient_save_state()
-            if not STATE.casting and not STATE.link_active:
+            if (not STATE.casting and not STATE.link_active
+                    and STATE.screen in ("idle", "ambient", "boot")):
                 to_idle("ambient album selected")
         elif action == "set_smart_rotate":
             STATE.ambient_smart_rotate = bool(data.get("enabled"))
             _ambient_save_state()
             if STATE.ambient_smart_rotate:
                 _ambient_backdrop_pass_async()
+        elif action == "rotate_photo":
+            result = _ambient_rotate_photo(
+                str(data.get("album") or ""), str(data.get("id") or ""),
+                int(data.get("degrees") or 90))
+            if not result.get("ok"):
+                self._json(404 if result.get("error") == "photo_not_found" else 500,
+                           result)
+                return
+        elif action == "delete_photo":
+            result = _ambient_delete_photo(
+                str(data.get("album") or ""), str(data.get("id") or ""))
+            if not result.get("ok"):
+                self._json(404 if result.get("error") == "photo_not_found" else 500,
+                           result)
+                return
+        elif action == "delete_photos":
+            ids = data.get("ids")
+            if ids is None and data.get("id") is not None:
+                ids = [data.get("id")]
+            result = _ambient_delete_photos(
+                str(data.get("link") or data.get("album") or ""), ids or [])
+            if not result.get("ok"):
+                self._json(404 if result.get("error") == "unknown_album" else 400,
+                           result)
+                return
+        elif action == "show_photo":
+            try:
+                duration = int(data.get("durationSeconds") or 30)
+            except (TypeError, ValueError):
+                duration = 30
+            ok, error = _ambient_show_photo(
+                str(data.get("album") or ""), str(data.get("id") or ""),
+                duration)
+            if not ok:
+                status = 409 if error == "tv_busy" else 404 if error == "photo_not_found" else 500
+                self._json(status, {"error": error})
+                return
         elif action == "set_enabled":
             STATE.ambient_enabled = bool(data.get("enabled"))
             _ambient_save_state()
-            if STATE.ambient_enabled:
-                to_idle("ambient enabled")
-            elif STATE.screen == "ambient":
-                to_idle("ambient disabled")
+            # Never interrupt live playback. The flag is the desired state;
+            # to_idle checks it under MPV_TRANSITION_LOCK when playback ends.
+            if not STATE.casting and not STATE.link_active:
+                if STATE.ambient_enabled:
+                    if not (STATE.screen == "ambient"
+                            and STATE.phase == PHASE_AMBIENT_ACTIVE):
+                        if STATE.screen in ("idle", "ambient", "boot"):
+                            to_idle("ambient enabled")
+                elif (STATE.screen == "ambient"
+                      or STATE.phase in (PHASE_AMBIENT_STARTING,
+                                         PHASE_AMBIENT_ACTIVE,
+                                         PHASE_RECOVERING)):
+                    # Always serialize OFF with an in-flight ON transition.
+                    to_idle("ambient disabled")
         elif action == "refresh":
             _ambient_kick("manual")
+        elif action == "resync_album":
+            url = str(data.get("url") or "")
+            if url not in STATE.ambient_links:
+                self._json(400, {"error": "unknown_album"})
+                return
+            _ambient_kick("resync %s" % url[:40])
+        elif action in ("next", "prev"):
+            # Manual slideshow skip from the phone (ambient screen only).
+            if (STATE.screen == "ambient" and not STATE.casting
+                    and not STATE.link_active):
+                _mpv_cmd("playlist-next" if action == "next" else "playlist-prev")
         else:
             self._json(400, {"error": "unknown_action", "action": action})
             return
         self._json(200, _ambient_status())
+
+    def _bluetooth_post(self):
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            data = json.loads(self.rfile.read(length) or b"{}")
+        except (ValueError, TypeError):
+            self._json(400, {"error": "bad_request"})
+            return
+        action = str(data.get("action") or "")
+        if action not in ("refresh",):
+            log("bt action: %s %s" % (action, str(data.get("address") or "").upper()))
+        if action == "set_enabled":
+            on = bool(data.get("enabled"))
+            with BT_LOCK:
+                STATE.bt_enabled = on
+                STATE.bt_error = None
+                if not on:
+                    STATE.bt_scanning = False
+            _bt_save_settings()
+            _bt_enqueue("enable", on)
+        elif action == "scan":
+            on = bool(data.get("enabled", True))
+            if on and not STATE.bt_enabled:
+                self._json(409, {"error": "bluetooth_off"})
+                return
+            _bt_enqueue("scan", on)
+        elif action == "pair":
+            mac = str(data.get("address") or "").upper()
+            if not mac:
+                self._json(400, {"error": "missing_address"})
+                return
+            _bt_enqueue("pair", mac)
+        elif action == "connect":
+            mac = str(data.get("address") or "").upper()
+            if not mac:
+                self._json(400, {"error": "missing_address"})
+                return
+            _bt_enqueue("connect", mac)
+        elif action == "disconnect":
+            mac = str(data.get("address") or "").upper()
+            _bt_enqueue("disconnect", mac)
+        elif action == "reconnect":
+            mac = str(data.get("address") or "").upper()
+            if not mac:
+                self._json(400, {"error": "missing_address"})
+                return
+            _bt_enqueue("reconnect", mac)
+        elif action == "forget":
+            mac = str(data.get("address") or "").upper()
+            if not mac:
+                self._json(400, {"error": "missing_address"})
+                return
+            _bt_enqueue("forget", mac)
+        elif action == "refresh":
+            _bt_refresh_devices(force_info=False)
+        else:
+            self._json(400, {"error": "unknown_action", "action": action})
+            return
+        self._json(200, _bt_status())
+
+    # ---- Live TV / media / CEC REST (Phases 1-7)
+
+    def _live_tv_get(self, parsed):
+        route = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
+
+        def one(name, default=""):
+            v = qs.get(name)
+            return v[0] if v else default
+
+        def many(name):
+            out = []
+            for v in qs.get(name, []) + qs.get(name + "[]", []):
+                out += [x.strip() for x in v.split(",") if x.strip()]
+            return out
+
+        if route in ("/iptv", "/iptv/status"):
+            payload = IPTV.meta()
+            payload["now"] = _now_playing_summary()
+            self._json(200, payload)
+        elif route == "/iptv/catalogue":
+            try:
+                res = IPTV.search(
+                    countries=many("country"), categories=many("category"),
+                    languages=many("language"), q=one("q"),
+                    source=one("source"),
+                    my=one("my").lower() in ("1", "true", "yes"),
+                    limit=int(one("limit", "50") or 50),
+                    offset=int(one("offset", "0") or 0))
+            except Exception as exc:
+                self._json(500, {"error": "query_failed", "detail": str(exc)[:200]})
+                return
+            res["refreshing"] = IPTV.status().get("refreshing", False)
+            res["lastError"] = IPTV.status().get("lastError")
+            self._json(200, res)
+        elif route == "/iptv/channel":
+            ch = IPTV.channel(one("id"))
+            if not ch:
+                self._json(404, {"error": "not_found"})
+            else:
+                self._json(200, ch)
+        elif route == "/media":
+            res = _media_list(one("dir", ""))
+            if res is None:
+                self._json(404, {"error": "bad_dir"})
+            else:
+                res["now"] = _now_playing_summary()
+                self._json(200, res)
+        elif route == "/cec":
+            self._json(200, _cec_status())
+        elif route == "/scale":
+            self._json(200, _scale_state(one("id")))
+
+    def _live_tv_post(self, parsed):
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            data = json.loads(self.rfile.read(length) or b"{}")
+            if not isinstance(data, dict):
+                data = {}
+        except (ValueError, TypeError):
+            self._json(400, {"error": "bad_request"})
+            return
+        if parsed.path == "/iptv":
+            self._iptv_post(data)
+        elif parsed.path == "/media":
+            self._media_post(data)
+        elif parsed.path == "/scale":
+            res = _scale_post(data)
+            self._json(200 if res.get("ok") else 400, res)
+        else:
+            action = str(data.get("action") or "").strip()
+            res = _cec_action(action)
+            self._json(200 if res.get("ok", True) else 400, res)
+
+    def _iptv_post(self, data):
+        action = str(data.get("action") or "").strip()
+        if action == "refresh":
+            threading.Thread(target=IPTV.refresh, kwargs={"force": True},
+                             daemon=True, name="iptv-manual").start()
+            payload = IPTV.meta()
+            payload["now"] = _now_playing_summary()
+            self._json(200, payload)
+        elif action in ("my_add", "my_remove"):
+            cid = str(data.get("id") or "").strip()
+            res = (IPTV.my_add(cid) if action == "my_add"
+                   else IPTV.my_remove(cid))
+            self._json(200 if res.get("ok") else 400, res)
+        elif action == "play":
+            cid = str(data.get("id") or "").strip()
+            url = str(data.get("url") or "").strip()
+            title = str(data.get("title") or "").strip()
+            if not cid and not url:
+                self._json(400, {"error": "missing_id"})
+                return
+            if url and not url.startswith(("http://", "https://")):
+                self._json(400, {"error": "bad_url"})
+                return
+            if cid and not url and not IPTV.channel(cid):
+                self._json(404, {"error": "unknown_channel"})
+                return
+            si = data.get("streamIndex", 0)
+            res = live_play(cid, url, title, stream_index=si)
+            self._json(200 if res.get("ok") else 400, res)
+        elif action == "stop":
+            stop_link_player()
+            self._json(200, {"ok": True, "state": "idle"})
+        elif action in ("source_next", "next_source"):
+            res = _switch_live_source(1)
+            self._json(200 if res.get("ok") else 400, res)
+        elif action in ("source_prev", "prev_source"):
+            res = _switch_live_source(-1)
+            self._json(200 if res.get("ok") else 400, res)
+        elif action == "add_m3u":
+            url = str(data.get("url") or "").strip()
+            name = str(data.get("name") or "").strip()
+            res = IPTV.add_m3u(url, name)
+            self._json(200 if res.get("ok") else 400, res)
+        elif action == "remove_source":
+            res = IPTV.remove_source(str(data.get("source") or "").strip())
+            self._json(200 if res.get("ok") else 400, res)
+        elif action == "web_play":
+            url = str(data.get("url") or "").strip()
+            if not url.startswith(("http://", "https://")):
+                self._json(400, {"error": "bad_url"})
+                return
+            threading.Thread(target=_web_start_job, args=(url, None),
+                             daemon=True, name="web-start").start()
+            self._json(200, {"ok": True, "starting": True})
+        elif action == "web_stop":
+            stop_link_player()
+            self._json(200, {"ok": True})
+        else:
+            self._json(400, {"error": "unknown_action", "action": action})
+
+    def _media_post(self, data):
+        action = str(data.get("action") or "").strip()
+        if action == "play":
+            res = media_play(str(data.get("path") or ""))
+            self._json(200 if res.get("ok") else 404, res)
+        elif action == "stop":
+            if STATE.link_active and STATE.link_kind == "movie":
+                stop_link_player()
+            self._json(200, {"ok": True, "state": "idle"})
+        elif action == "refresh":
+            res = _media_list(str(data.get("dir") or ""))
+            self._json(200 if res is not None else 404,
+                       res if res is not None else {"error": "bad_dir"})
+        elif action == "delete":
+            rel = str(data.get("path") or "").strip()
+            full = _media_resolve(rel)
+            if full is None:
+                # allow empty dir deletion
+                root = os.path.realpath(_media_root())
+                target = os.path.realpath(os.path.join(root, rel.strip().strip("/")))
+                if (target != root and target.startswith(root + os.sep)
+                        and os.path.isdir(target) and not os.listdir(target)):
+                    try:
+                        os.rmdir(target)
+                        self._json(200, {"ok": True})
+                        return
+                    except OSError as e:
+                        self._json(400, {"ok": False, "error": str(e)})
+                        return
+                self._json(404, {"ok": False, "error": "not_found"})
+                return
+            try:
+                if os.path.isdir(full) and not os.path.islink(full):
+                    if os.listdir(full):
+                        self._json(400, {"ok": False, "error": "dir_not_empty"})
+                        return
+                    os.rmdir(full)
+                else:
+                    os.remove(full)
+                self._json(200, {"ok": True})
+            except OSError as e:
+                self._json(400, {"ok": False, "error": str(e)})
+        elif action == "rename":
+            old_rel = str(data.get("path") or "").strip()
+            new_name = str(data.get("newName") or "").strip()
+            root = os.path.realpath(_media_root())
+            old_full = os.path.realpath(os.path.join(root, old_rel.strip().strip("/")))
+            if not (old_full != root and old_full.startswith(root + os.sep)):
+                self._json(400, {"ok": False, "error": "bad_path"})
+                return
+            if not os.path.exists(old_full):
+                self._json(404, {"ok": False, "error": "not_found"})
+                return
+            if not new_name or "/" in new_name or "\\" in new_name:
+                self._json(400, {"ok": False, "error": "bad_name"})
+                return
+            new_full = os.path.join(os.path.dirname(old_full), new_name)
+            new_full = os.path.realpath(new_full)
+            if not (new_full != root and new_full.startswith(root + os.sep)):
+                self._json(400, {"ok": False, "error": "bad_name"})
+                return
+            if os.path.exists(new_full):
+                self._json(400, {"ok": False, "error": "exists"})
+                return
+            try:
+                os.rename(old_full, new_full)
+                self._json(200, {"ok": True, "path": os.path.relpath(new_full, root).replace(os.sep, "/")})
+            except OSError as e:
+                self._json(400, {"ok": False, "error": str(e)})
+        elif action == "mkdir":
+            rel = str(data.get("path") or "").strip()
+            root = os.path.realpath(_media_root())
+            target = os.path.realpath(os.path.join(root, rel.strip().strip("/")))
+            if not (target != root and target.startswith(root + os.sep)):
+                self._json(400, {"ok": False, "error": "bad_path"})
+                return
+            try:
+                os.makedirs(target, exist_ok=True)
+                self._json(200, {"ok": True})
+            except OSError as e:
+                self._json(400, {"ok": False, "error": str(e)})
+        elif action == "set_root":
+            path = str(data.get("path") or "").strip()
+            if not path or not os.path.isabs(path):
+                self._json(400, {"ok": False, "error": "bad_path"})
+                return
+            if not os.path.isdir(path):
+                self._json(400, {"ok": False, "error": "not_a_dir"})
+                return
+            try:
+                with open(_media_root_file(), "w") as f:
+                    f.write(path)
+            except OSError as e:
+                self._json(500, {"ok": False, "error": str(e)})
+                return
+            self._json(200, {"ok": True, "root": path})
+        else:
+            self._json(400, {"error": "unknown_action", "action": action})
 
     def serve_ws(self):
         self.close_connection = True
@@ -4553,10 +8271,14 @@ class Handler(BaseHTTPRequestHandler):
             if not authed:
                 if msg.get("type") == "hello" and STATE.check_token(str(msg.get("token", ""))):
                     authed = True
+                    self._ws_cid = STATE.ws_clients.add(self._send_json)
+                    lease = _WsLease(STATE.ws_clients, self._ws_cid)
                     STATE.ws_sender = self._send_json
                     self._send_json({"type": "welcome", "name": STATE.name,
                                      "state": "casting" if STATE.casting else "idle"})
-                    log("ws authenticated")
+                    # New phone gets the authoritative snapshot immediately.
+                    self._send_json(_build_state_snapshot(_next_revision()))
+                    log("ws authenticated (clients=%d)" % STATE.ws_clients.count())
                 else:
                     self.wfile.write(ws_frame(struct.pack(">H", 4401) + b"unauthorized", opcode=8))
                     self.wfile.flush()
@@ -4598,6 +8320,7 @@ class Handler(BaseHTTPRequestHandler):
                     except (TypeError, ValueError):
                         bitrate_bps = 0
                     vcodec = str(media.get("vcodec", ""))
+                    is_live = bool(media.get("isLive"))
                     skip_segments = media.get("skipSegments")
                     rung = str(media.get("rung", ""))
                     reresolve = bool(media.get("reresolve"))
@@ -4618,11 +8341,45 @@ class Handler(BaseHTTPRequestHandler):
                         try:
                             if STATE.casting:
                                 end_cast_session("link takeover")
+                            play_url, play_audio = url, audio_url
+                            play_title, play_vcodec = title, vcodec
+                            referrer, page_source = "", ""
+                            if not vcodec and not _is_direct_media_url(url):
+                                log("page link -> Pi web resolve: %s" % url[:160])
+                                try:
+                                    wr = iptv.web_resolve(url, timeout=30)
+                                except Exception as wexc:
+                                    wr = {"ok": False,
+                                          "error": "incompatible: %s" % wexc}
+                                if STATE.session_gen != gen0:
+                                    return
+                                if not wr.get("ok"):
+                                    send({"type": "session.state",
+                                          "state": "error",
+                                          "error": wr.get("error")
+                                          or "incompatible: no video found on this page"})
+                                    log("page link resolve failed: %s"
+                                        % (wr.get("error") or "?"))
+                                    return
+                                play_url = wr.get("url") or ""
+                                play_audio = wr.get("audio_url") or None
+                                play_title = title or wr.get("title") or url
+                                play_vcodec = wr.get("vcodec") or ""
+                                referrer = wr.get("referrer") or ""
+                                page_source = url
                             pre = STATE.session_gen
                             ok, err = start_link_player(
-                                url, audio_url, title, vcodec, skip_segments,
-                                rung=rung, bitrate_bps=bitrate_bps,
-                                start_pos=resume_pos, reresolve=reresolve)
+                                play_url, play_audio, play_title, play_vcodec,
+                                skip_segments, rung=rung,
+                                bitrate_bps=bitrate_bps, start_pos=resume_pos,
+                                reresolve=reresolve, is_live=is_live,
+                                referrer=referrer)
+                            if ok and page_source:
+                                with CAST_LOCK:
+                                    if STATE.session_gen == pre + 1:
+                                        STATE.link_kind = "web"
+                                        STATE.link_source = page_source
+                                        STATE.watch_reresolve_attempts = 0
                         except Exception as exc:  # never die silently
                             ok, err = False, "start_exception:%s" % exc
                             pre = STATE.session_gen
@@ -4652,65 +8409,29 @@ class Handler(BaseHTTPRequestHandler):
                 stop_link_player()
                 self._send_json({"type": "session.state", "state": "idle"})
                 log("link session stopped")
-            elif mtype == "session.command":
+            elif mtype in ("state.get", "state.subscribe", "get_state"):
+                self._send_json(_build_state_snapshot(_next_revision()))
+            elif mtype in ("session.command", "remote.command", "remote"):
                 action = str(msg.get("action", ""))
+                self._send_json(_execute_remote_command(action, msg))
                 if action == "stop":
-                    stop_link_player()
+                    # Legacy phones still expect the old session.state shape.
                     self._send_json({"type": "session.state", "state": "idle"})
-                elif action == "seek":
-                    try:
-                        _mpv_cmd("seek", float(msg.get("position") or 0), "absolute+exact")
-                    except (TypeError, ValueError):
-                        pass
-                    _send_watch_status()
-                elif action == "seek_rel":
-                    # WH025: ±10 s skip from the Pi-routed bar.
-                    try:
-                        _mpv_cmd("seek", float(msg.get("delta") or 0), "relative")
-                    except (TypeError, ValueError):
-                        pass
-                    _send_watch_status()
-                elif action == "speed":
-                    try:
-                        _mpv_cmd("set_property", "speed", float(msg.get("speed") or 1))
-                    except (TypeError, ValueError):
-                        pass
-                    time.sleep(0.05)
-                    _send_watch_status()
-                elif action == "volume":
-                    try:
-                        if msg.get("value") is not None:
-                            _mpv_cmd("set_property", "volume", float(msg.get("value")))
-                        else:
-                            _mpv_cmd("add", "volume", float(msg.get("delta") or 5))
-                    except (TypeError, ValueError):
-                        pass
-                elif action == "sid":
-                    # WH025 captions toggle: sid int, or off/-1/None.
-                    sid_v = msg.get("sid")
-                    try:
-                        _mpv_cmd("set_property", "sid",
-                                 "no" if sid_v in (None, "off", -1, False) else int(sid_v))
-                    except (TypeError, ValueError):
-                        pass
-                    time.sleep(0.05)
-                    _send_watch_status()
-                elif action == "sub_add":
-                    sub_url = str(msg.get("url", ""))
-                    if sub_url.startswith(("http://", "https://")):
-                        _mpv_cmd("sub-add", sub_url, "auto")
-                        time.sleep(0.05)
-                        _send_watch_status()
-                elif action in ("pause", "play", "resume"):
-                    mpv_ipc(MPV_IPC_PATH,
-                            ["set_property", "pause", action == "pause"])
-                    self._send_json({"type": "session.state",
-                                     "state": "paused" if action == "pause" else "playing",
-                                     "title": STATE.link_title})
-                    time.sleep(0.05)
-                    _send_watch_status()
+            elif mtype == "web.play":
+                web_url = str(msg.get("url") or "").strip()
+                if not web_url.startswith(("http://", "https://")):
+                    self._send_json({"type": "session.state", "state": "error",
+                                     "error": "bad_url"})
                 else:
-                    self._send_json({"type": "error", "error": "unknown_command"})
+                    threading.Thread(target=_web_start_job,
+                                     args=(web_url, self._send_json),
+                                     daemon=True, name="web-start-ws").start()
+            elif mtype == "web.stop":
+                stop_link_player()
+                self._send_json({"type": "session.state", "state": "idle"})
+            elif mtype == "iptv.stop":
+                stop_link_player()
+                self._send_json({"type": "iptv.state", "state": "idle"})
             elif mtype == "cast_state":
                 if msg.get("state") == "casting":
                     # WH015 §3: the phone's local flag is NOT proof. Only an
@@ -4733,22 +8454,8 @@ class Handler(BaseHTTPRequestHandler):
                 }
                 STATE.meta_wall = time.time()
                 art_b64 = msg.get("artworkB64") or ""
-                art_changed = False
-                if art_b64 and len(art_b64) < 400000:
-                    try:
-                        raw = base64.b64decode(art_b64)
-                        if raw[:2] == b"\xff\xd8":
-                            tmp = os.path.join(SCREENS_DIR, ".art.jpg.tmp")
-                            with open(tmp, "wb") as fh:
-                                fh.write(raw)
-                            STATE.art_path = os.path.join(SCREENS_DIR, "art.jpg")
-                            os.replace(tmp, STATE.art_path)
-                            new_hash = hashlib.md5(raw).hexdigest()
-                            art_changed = (new_hash != getattr(
-                                STATE, "art_hash", None))
-                            STATE.art_hash = new_hash
-                    except Exception as exc:
-                        log("artwork decode failed:", exc)
+                if art_b64:
+                    _apply_art_b64(art_b64)
                 # Push when the WANTED card differs from the last
                 # pushed one — not only on title change: the
                 # session-start metadata often arrives before the
@@ -4774,10 +8481,52 @@ class Handler(BaseHTTPRequestHandler):
                 elif STATE.casting and STATE.screen == "playing":
                     show_osd_text("Casting from %s"
                                   % (STATE.cast_meta.get("app") or "phone"), 5000)
+            elif mtype == "artwork":
+                # Split metadata/artwork frame (Android encodes artwork off
+                # the main thread): update sleeve and re-render the card.
+                art_b64 = msg.get("artworkB64") or ""
+                changed = _apply_art_b64(art_b64)
+                if changed:
+                    meta = STATE.cast_meta or {}
+                    want_key = (meta.get("title", ""), meta.get("artist", ""),
+                                meta.get("album", ""),
+                                getattr(STATE, "art_hash", None))
+                    if (STATE.screen == "audio"
+                            and want_key != getattr(STATE, "card_pushed_key", None)):
+                        STATE.card_gen += 1
+                        STATE.card_want_key = want_key
+                        STATE.card_event.set()
+                    log("artwork updated (%d b64 chars)" % len(art_b64))
             elif mtype == "unpair":
                 STATE.unpair()
                 end_cast_session("unpair")
                 self._send_json({"type": "unpaired"})
+            elif mtype == "system":
+                action = str(msg.get("action", ""))
+                if action == "clean_memory":
+                    res = _system_clean_memory()
+                    self._send_json({"type": "system.result",
+                                     "action": "clean_memory",
+                                     "ok": res["ok"],
+                                     "message": res["message"]})
+                elif action == "reboot":
+                    self._send_json({"type": "system.result",
+                                     "action": "reboot", "ok": True,
+                                     "message": "TV is rebooting\u2026"})
+                    timer = threading.Timer(0.8, _system_reboot)
+                    timer.daemon = True
+                    timer.start()
+                elif action == "power_off":
+                    self._send_json({"type": "system.result",
+                                     "action": "power_off", "ok": True,
+                                     "message": "TV is shutting down\u2026"})
+                    timer = threading.Timer(0.8, _system_poweroff)
+                    timer.daemon = True
+                    timer.start()
+                else:
+                    self._send_json({"type": "system.result",
+                                     "action": action, "ok": False,
+                                     "message": "unknown system action"})
             else:
                 self._send_json({"type": "error", "error": "unknown_type"})
 
@@ -4788,9 +8537,15 @@ class Handler(BaseHTTPRequestHandler):
         lock = getattr(self, "_send_lock", None)
         if lock is None:
             lock = self._send_lock = threading.Lock()
-        with lock:
-            self.wfile.write(ws_frame(json.dumps(payload).encode("utf-8"), opcode=1))
-            self.wfile.flush()
+        try:
+            with lock:
+                self.wfile.write(ws_frame(json.dumps(payload).encode("utf-8"), opcode=1))
+                self.wfile.flush()
+        except Exception:
+            cid = getattr(self, "_ws_cid", None)
+            if cid is not None and STATE is not None:
+                STATE.ws_clients.remove(cid)
+            raise
 
 
 def _stats_loop():
@@ -4814,9 +8569,13 @@ def _stats_loop():
 # ---------------------------------------------------------------- main
 
 def main():
-    global STATE
+    global STATE, IPTV, MEDIA_ROOT
     settings = load_json(SETTINGS_PATH, {})
     STATE = ReceiverState(settings)
+    IPTV = iptv.Catalogue(log=log)
+    MEDIA_ROOT = iptv.media_dir()
+    log("iptv catalogue: %s (%d channels); media folder: %s"
+        % (IPTV.db_path, IPTV.status().get("channelCount", 0), MEDIA_ROOT))
     STATE.card_gen = 0
     STATE.card_event = threading.Event()
 
@@ -4848,9 +8607,9 @@ def main():
         while True:
             STATE.card_event.wait()
             STATE.card_event.clear()
-            # Debounce: phone sends title then artwork ~1 s apart;
-            # rendering the first would be wasted work.
-            time.sleep(0.8)
+            # Debounce: metadata and artwork arrive as separate frames;
+            # coalesce them (0.25 s) instead of rendering stale first art.
+            time.sleep(0.25)
             gen = STATE.card_gen
             want_key = getattr(STATE, "card_want_key", None)
             if STATE.screen != "audio":
@@ -4898,11 +8657,21 @@ def main():
 
     install_lua_script()
     _ambient_load_state()
+    try:
+        import led
+        led.init()
+        log("led controller initialized: driverOK=%s" % led.status().get("driverOK"))
+    except Exception as e:
+        log("led init failed: %s" % e)
     STATE.ambient_pass_running = False
     threading.Thread(target=code_rotation_loop, daemon=True, name="code-rotation").start()
     threading.Thread(target=remote_keys_loop, daemon=True, name="remote-keys").start()
     threading.Thread(target=mpv_health_loop, daemon=True, name="mpv-health").start()
     threading.Thread(target=_stats_loop, daemon=True, name="stats-1s").start()
+    threading.Thread(target=_iptv_auto_loop, daemon=True, name="iptv-refresh").start()
+    threading.Thread(target=_bt_worker_loop, daemon=True, name="bt-worker").start()
+    threading.Thread(target=_bt_watch_loop, daemon=True, name="bt-watch").start()
+    _bt_enqueue("init")
     RtspServer(STATE).start()
     threading.Thread(target=_ambient_osd_loop, daemon=True, name="ambient-osd").start()
     _ambient_backdrop_pass_async()

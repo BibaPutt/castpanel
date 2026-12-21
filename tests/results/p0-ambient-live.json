@@ -1,0 +1,48 @@
+{
+  "run_at": "2026-12-16T21:09:12",
+  "pi": "192.168.1.17",
+  "results": [
+    {
+      "id": "P0-AMB-1",
+      "desc": "/health and /ambient expose phase/screen",
+      "status": "PASS",
+      "evidence": "health.phase=AMBIENT_ACTIVE screen=ambient ambient.phase=AMBIENT_ACTIVE screen=ambient"
+    },
+    {
+      "id": "P0-AMB-2",
+      "desc": "20 rapid toggles ending ON -> ambient active, full playlist, 1 mpv",
+      "status": "PASS",
+      "evidence": "toggle_s=22.42 health=(ambient/AMBIENT_ACTIVE enabled=True photos=254) playlist=254 mpv_procs=1"
+    },
+    {
+      "id": "P0-AMB-3",
+      "desc": "20 rapid toggles ending OFF -> idle, ambient disabled",
+      "status": "PASS",
+      "evidence": "toggle_s=26.77 health=(idle/IDLE enabled=False) ambient=(idle/IDLE enabled=False)"
+    },
+    {
+      "id": "P0-AMB-4",
+      "desc": "restore ambient ON after rapid toggles",
+      "status": "PASS",
+      "evidence": "health=(ambient/AMBIENT_ACTIVE enabled=True)"
+    },
+    {
+      "id": "P0-AMB-5",
+      "desc": "ambient toggles during live cast do not replace playback",
+      "status": "PASS",
+      "evidence": "rtsp=RTSP/1.0 200 OK/RTSP/1.0 200 OK/RTSP/1.0 200 OK/RTSP/1.0 200 OK/RTSP/1.0 200 OK cast_before=(connecting/PLAYBACK_STARTING) after=(connecting/PLAYBACK_STARTING enabled=True)"
+    },
+    {
+      "id": "P0-AMB-6",
+      "desc": "ambient restored after cast TEARDOWN/close",
+      "status": "PASS",
+      "evidence": "health=(ambient/AMBIENT_ACTIVE state=idle enabled=True)"
+    },
+    {
+      "id": "P0-AMB-7",
+      "desc": "mpv kill/restart recovers to ambient with full playlist and fade vf",
+      "status": "PASS",
+      "evidence": "old_pid=29725 new_pid=43256 down_seen=True health=(ambient/AMBIENT_ACTIVE photos=254) playlist=254 vf=['fade', 'fade']"
+    }
+  ]
+}

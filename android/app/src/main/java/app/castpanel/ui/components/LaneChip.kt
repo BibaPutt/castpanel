@@ -3,22 +3,12 @@ package app.castpanel.ui.components
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ArrowDropDown
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -27,52 +17,41 @@ import app.castpanel.ui.theme.PillShape
 
 /** Casting lanes from PLAN.md §6. Auto is the default (§4.3 S1). */
 enum class CastLaneUi(val label: String, val chipLabel: String) {
-    Auto("Auto", "Auto"),
-    Audio("Audio only", "Audio"),
-    App("App capture", "App"),
-    Link("Link", "Link"),
+    Auto("Auto (best lane)", "Auto"),
+    Audio("Audio casting", "Audio"),
+    App("Screen/app casting", "Casting"),
+    Link("Link casting", "Link"),
 }
 
-/** Lane selector chip; opens the Auto / Audio only / App capture / Link menu. */
+/** Lane selector: one button per lane, one click to switch. */
 @Composable
 fun LaneChip(
     selected: CastLaneUi,
     onSelected: (CastLaneUi) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var expanded by remember { mutableStateOf(false) }
-    Box(modifier = modifier) {
-        Row(
-            modifier = Modifier
-                .clip(PillShape)
-                .background(MaterialTheme.colorScheme.surfaceVariant)
-                .border(1.dp, MaterialTheme.colorScheme.outline, PillShape)
-                .clickable { expanded = true }
-                .padding(horizontal = 14.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
+    Row(
+        modifier = modifier,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        CastLaneUi.entries.forEach { lane ->
+            val isSelected = lane == selected
             Text(
-                text = selected.chipLabel,
+                text = lane.chipLabel,
                 style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.onSurface,
+                color = if (isSelected) MaterialTheme.colorScheme.onPrimary
+                else MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier
+                    .clip(PillShape)
+                    .background(
+                        if (isSelected) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.surfaceVariant
+                    )
+                    .border(1.dp, MaterialTheme.colorScheme.outline, PillShape)
+                    .clickable { onSelected(lane) }
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
             )
-            Icon(
-                imageVector = Icons.Filled.ArrowDropDown,
-                contentDescription = "Choose casting lane",
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(18.dp),
-            )
-        }
-        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-            CastLaneUi.entries.forEach { lane ->
-                DropdownMenuItem(
-                    text = { Text(lane.label) },
-                    onClick = {
-                        onSelected(lane)
-                        expanded = false
-                    },
-                )
-            }
         }
     }
 }

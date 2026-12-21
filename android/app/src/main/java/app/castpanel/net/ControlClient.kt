@@ -59,6 +59,19 @@ class ControlClient(
     /** WH022: Pi detected RTP loss and asks for an IDR (loss recovery). */
     @Volatile var onRequestIdr: (() -> Unit)? = null
 
+    /** Pi system action result (clean_memory / reboot). */
+    @Volatile var onSystemResult: ((action: String, ok: Boolean, message: String) -> Unit)? = null
+
+    /** Live TV state pushes (starting / playing / idle / error). */
+    @Volatile var onIptvState: ((org.json.JSONObject) -> Unit)? = null
+
+    /** Local movie state pushes (starting / playing / idle / error). */
+    @Volatile var onMediaState: ((org.json.JSONObject) -> Unit)? = null
+
+    /** Multi-device sync: authoritative Pi state snapshot (on connect and on
+     *  every change). Revision-ordered; the UI applies the latest. */
+    @Volatile var onStateSnapshot: ((org.json.JSONObject) -> Unit)? = null
+
     @Volatile private var socket: WebSocket? = null
     @Volatile private var targetHost: String? = null
     @Volatile private var targetPort: Int = 8787
@@ -86,6 +99,16 @@ class ControlClient(
         socket = null
         _status.value = ControlStatus.Disconnected
         _lastRttMs.value = null
+    }
+
+    /** Permanent teardown for a disposed UI state: stop tasks and threads. */
+    fun shutdown() {
+        stop()
+        reconnectTask?.cancel(true)
+        pingTask?.cancel(true)
+        scheduler.shutdownNow()
+        http.dispatcher.executorService.shutdown()
+        http.connectionPool.evictAll()
     }
 
     private fun connectOnce() {
@@ -125,8 +148,8 @@ class ControlClient(
                     "media_key" -> onMediaKey?.invoke(json.optString("key"))
                     "session.state" -> onSessionState?.invoke(
                         json.optString("state"),
-                        json.optString("error").ifBlank { null },
-                        json.optString("title").ifBlank { null },
+                        if (json.isNull("error")) null else json.optString("error").ifBlank { null },
+                        if (json.isNull("title")) null else json.optString("title").ifBlank { null },
                         json.optDouble("position", 0.0),
                         json.optDouble("duration", 0.0),
                     )
@@ -145,6 +168,14 @@ class ControlClient(
                         json.optDouble("position", 0.0),
                     )
                     "request_idr" -> onRequestIdr?.invoke()
+                    "system.result" -> onSystemResult?.invoke(
+                        json.optString("action"),
+                        json.optBoolean("ok"),
+                        json.optString("message"),
+                    )
+                    "iptv.state" -> onIptvState?.invoke(json)
+                    "media.state" -> onMediaState?.invoke(json)
+                    "state.snapshot" -> onStateSnapshot?.invoke(json)
                     "bye" -> webSocket.close(1000, "bye")
                     else -> Unit
                 }

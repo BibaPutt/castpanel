@@ -84,7 +84,7 @@ local function enable()
     last_t, last_drops = nil, nil
     mp.msg.info("castpanel-stats ON")
     if timer then timer:kill() end
-    timer = mp.add_periodic_timer(0.5, tick)
+    timer = mp.add_periodic_timer(1.0, tick)
     timer:resume()
     tick()
 end
@@ -115,10 +115,12 @@ local watch_ov = mp.create_osd_overlay("ass-events")
 local watchMode, watchFirst, watchStarted = false, false, false
 local noticeText, noticeUntil = "", 0
 local idleTicks = 0
+local watchLastAss = nil
 
 local function watch_clear()
     watch_ov.data = ""
     watch_ov:update()
+    watchLastAss = ""
 end
 
 -- mpv 0.40 renamed add_script_message -> register_script_message.
@@ -224,11 +226,14 @@ local function watch_tick()
         ass = ass .. [[{\an8\pos(]] .. (bx + math.floor(bw3 / 2)) .. "," .. 20
             .. [[\fs]] .. fs .. [[\c&H18B7D8&\bord0\shad0}]] .. noticeText
     end
-    watch_ov.data = ass
-    watch_ov:update()
+    if ass ~= watchLastAss then
+        watchLastAss = ass
+        watch_ov.data = ass
+        watch_ov:update()
+    end
 end
 
-mp.add_periodic_timer(0.25, watch_tick)
+mp.add_periodic_timer(0.5, watch_tick)
 mp.register_event("shutdown", function()
     watchMode = false
     watch_clear()

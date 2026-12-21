@@ -37,6 +37,12 @@ object TransportRemote {  // public: CastPanelState.dispatchTransport returns Re
     /** Verify window per path (media-key, then direct) in milliseconds. */
     private const val VERIFY_MS = 3_000L
 
+    data class QueueEntry(
+        val id: Long,
+        val title: String,
+        val subtitle: String,
+    )
+
     data class Snapshot(
         val pkg: String = "",
         val label: String = "",
@@ -50,6 +56,9 @@ object TransportRemote {  // public: CastPanelState.dispatchTransport returns Re
         val hasSession: Boolean = false,
         /** Notification-listener grant present (getActiveSessions allowed). */
         val hasAccess: Boolean = false,
+        /** Source app's media-session queue, when it publishes one. */
+        val queue: List<QueueEntry> = emptyList(),
+        val activeQueueId: Long = -1L,
     )
 
     enum class Result { Applied, Rejected, NoSession, NoAccess }
@@ -150,6 +159,16 @@ object TransportRemote {  // public: CastPanelState.dispatchTransport returns Re
             }
             return ""
         }
+        val queue = runCatching {
+            c.queue.orEmpty().take(30).map { item ->
+                val desc = item.description
+                QueueEntry(
+                    id = item.queueId,
+                    title = desc?.title?.toString().orEmpty(),
+                    subtitle = desc?.subtitle?.toString().orEmpty(),
+                )
+            }
+        }.getOrDefault(emptyList())
         _snapshot.value = Snapshot(
             pkg = pkg,
             label = pkg, // label resolved by UI layer (needs PackageManager); pkg is stable identity
@@ -170,7 +189,35 @@ object TransportRemote {  // public: CastPanelState.dispatchTransport returns Re
             actionsMask = pb?.actions ?: 0L,
             hasSession = true,
             hasAccess = hasAccess,
+            queue = queue,
+            activeQueueId = pb?.activeQueueItemId ?: -1L,
         )
+    }
+
+    /** Jump to an item from the source app's published media queue. */
+    fun skipToQueueItem(context: Context, queueId: Long): Result {
+        val snap = _snapshot.value
+        if (!snap.hasAccess) {
+            _notice.value = "Transport needs notification access"
+            return Result.NoAccess
+        }
+        val c = controller ?: run {
+            refresh(context)
+            controller
+        } ?: run {
+            _notice.value = "No playing app found"
+            return Result.NoSession
+        }
+        return try {
+            c.transportControls.skipToQueueItem(queueId)
+            _notice.value = null
+            refresh(context, snap.pkg)
+            Result.Applied
+        } catch (t: Throwable) {
+            Log.i(TAG, "skipToQueueItem failed: ${t.message}")
+            _notice.value = "This app did not accept the command"
+            Result.Rejected
+        }
     }
 
     fun currentController(): MediaController? = controller
@@ -208,17 +255,28 @@ object TransportRemote {  // public: CastPanelState.dispatchTransport returns Re
         val bmp = meta.getBitmap(MediaMetadata.METADATA_KEY_ART)
             ?: meta.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART) ?: return null
         return runCatching {
-            val scaled = if (bmp.width > 320 || bmp.height > 320) {
-                val s = 320f / maxOf(bmp.width, bmp.height)
-                android.graphics.Bitmap.createScaledBitmap(
-                    bmp, (bmp.width * s).toInt().coerceAtLeast(1),
-                    (bmp.height * s).toInt().coerceAtLeast(1), true,
-                )
-            } else bmp
+            val scaled = scaleArt(bmp, 320)
             val out = java.io.ByteArrayOutputStream()
             scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, 72, out)
             out.toByteArray()
         }.getOrNull()
+    }
+
+    /** Artwork for the in-app player, scaled to [maxPx] (IO thread). */
+    fun currentArtBitmap(maxPx: Int): android.graphics.Bitmap? {
+        val meta = controller?.metadata ?: return null
+        val bmp = meta.getBitmap(MediaMetadata.METADATA_KEY_ART)
+            ?: meta.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART) ?: return null
+        return runCatching { scaleArt(bmp, maxPx) }.getOrNull()
+    }
+
+    private fun scaleArt(bmp: android.graphics.Bitmap, maxPx: Int): android.graphics.Bitmap {
+        if (bmp.width <= maxPx && bmp.height <= maxPx) return bmp
+        val s = maxPx.toFloat() / maxOf(bmp.width, bmp.height)
+        return android.graphics.Bitmap.createScaledBitmap(
+            bmp, (bmp.width * s).toInt().coerceAtLeast(1),
+            (bmp.height * s).toInt().coerceAtLeast(1), true,
+        )
     }
 
     /**
@@ -240,6 +298,11 @@ object TransportRemote {  // public: CastPanelState.dispatchTransport returns Re
             _notice.value = "No playing app found"
             return Result.NoSession
         }
+        // Seek is handled before the button policy: seek_to is a valid
+        // action even though TransportPolicy.Call only models buttons.
+        if (action.equals("seek", true) || action.equals("seek_to", true)) {
+            return applySeek(c, snap, seekPositionMs, context)
+        }
         val call = TransportPolicy.decide(action, snap.isPlaying, snap.actionsMask)
         if (call == TransportPolicy.Call.UNSUPPORTED) {
             Log.i(TAG, "action '$action' unsupported by ${snap.pkg} (mask=${snap.actionsMask})")
@@ -252,9 +315,6 @@ object TransportRemote {  // public: CastPanelState.dispatchTransport returns Re
         // TransportControls commands are silently ignored, while system
         // media-key routing to the media-button session flips play/pause.
         // CANONICAL FIX documented for the report (WH018 A1/A4 deviation).
-        if (action.equals("seek", true) || action.equals("seek_to", true)) {
-            return applySeek(c, snap, seekPositionMs, context)
-        }
         if (dispatchViaMediaKey(context, call)) {
             if (verify(context, snap, call, expected)) return Result.Applied
             Log.i(TAG, "media-key $call did not verify on ${snap.pkg}; trying direct controls")

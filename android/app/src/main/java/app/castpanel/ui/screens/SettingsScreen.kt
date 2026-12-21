@@ -1,5 +1,6 @@
 package app.castpanel.ui.screens
 
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -20,7 +21,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Cast
 import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.Headset
 import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.Lightbulb
 import androidx.compose.material.icons.filled.Insights
 import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material3.Icon
@@ -33,15 +36,24 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.core.graphics.drawable.toBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.dp
+import app.castpanel.capture.AudioCaptureState
+import app.castpanel.capture.VideoCaptureState
+import app.castpanel.compat.DeviceCompat
 import app.castpanel.net.ControlStatus
 import app.castpanel.ui.CastPanelState
+import app.castpanel.ui.LinkUiState
 import app.castpanel.ui.components.GlassCard
 import app.castpanel.ui.components.PillStyle
 import app.castpanel.ui.components.SquirclePill
@@ -72,6 +84,8 @@ import java.util.Locale
 fun SettingsScreen(
     state: CastPanelState,
     modifier: Modifier = Modifier,
+    onOpenPhotos: () -> Unit = {},
+    onOpenLedPanel: () -> Unit = {},
 ) {
     val audioBitrate by state.audioBitrateKbps.collectAsState()
     var videoCap by remember { mutableStateOf(6) }
@@ -83,6 +97,19 @@ fun SettingsScreen(
     val controlStatus by state.controlStatus.collectAsState()
     val rttMs by state.lastRttMs.collectAsState()
     val pairedRow = rows.firstOrNull { it.paired }
+    val audioCasting by AudioCaptureState.casting.collectAsState()
+    val audioLive by AudioCaptureState.live.collectAsState()
+    val audioPackets by AudioCaptureState.packetsSent.collectAsState()
+    val videoCasting by VideoCaptureState.casting.collectAsState()
+    val videoLive by VideoCaptureState.live.collectAsState()
+    val videoFrames by VideoCaptureState.packetsSent.collectAsState()
+    val videoWidth by VideoCaptureState.width.collectAsState()
+    val videoHeight by VideoCaptureState.height.collectAsState()
+    val linkState by state.linkState.collectAsState()
+    val btStatus by state.btStatus.collectAsState()
+    val btError by state.btError.collectAsState()
+    val ledStatus by state.ledStatus.collectAsState()
+    val ledError by state.ledError.collectAsState()
 
     Column(
         modifier = modifier
@@ -97,6 +124,20 @@ fun SettingsScreen(
             color = MaterialTheme.colorScheme.onSurface,
         )
         Spacer(Modifier.height(22.dp))
+
+        SectionTitle("LED Panel")
+        GlassCard(modifier = Modifier.fillMaxWidth()) {
+            SettingRow(
+                icon = Icons.Filled.Lightbulb,
+                title = "LED PANEL (TAP)",
+                subtitle = ledStatus?.let { "${it.mode.replaceFirstChar { c -> c.uppercase() }} � ${it.channels.joinToString(" + ") { it.replaceFirstChar { c -> c.uppercase() } }}" } ?: "Ambient Flow � All three",
+                onClick = onOpenLedPanel,
+            )
+            if (ledError != null) {
+                Text(ledError!!, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+            }
+        }
+        Spacer(Modifier.height(12.dp))
 
         SectionTitle("Receiver")
         GlassCard(modifier = Modifier.fillMaxWidth()) {
@@ -123,6 +164,230 @@ fun SettingsScreen(
                 modifier = Modifier.fillMaxWidth(),
                 onClick = state::forget,
             )
+        }
+
+        Spacer(Modifier.height(24.dp))
+        SectionTitle("Bluetooth audio")
+        LaunchedEffect(Unit) {
+            while (true) {
+                state.refreshBluetooth()
+                delay(2500)
+            }
+        }
+        GlassCard(modifier = Modifier.fillMaxWidth()) {
+            val bt = btStatus
+            SettingSwitchRow(
+                icon = Icons.Filled.Headset,
+                title = "Bluetooth audio",
+                subtitle = if (bt?.enabled == true) {
+                    "Send TV sound to Bluetooth headphones"
+                } else {
+                    "Off \u00b7 TV speakers stay active"
+                },
+                checked = bt?.enabled == true,
+                onCheckedChange = { on ->
+                    if (pairedRow != null && bt?.busy == null) {
+                        state.setBluetoothEnabled(on)
+                    }
+                },
+            )
+            Spacer(Modifier.height(12.dp))
+            when {
+                pairedRow == null -> Text(
+                    text = "Pair a receiver first \u2014 Bluetooth runs on the TV.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                bt == null -> Text(
+                    text = btError ?: "Loading from the TV\u2026",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (btError != null) MaterialTheme.colorScheme.error
+                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                else -> {
+                    val busyText = when (bt.busy) {
+                        "starting" -> "Starting Bluetooth\u2026"
+                        "stopping" -> "Stopping Bluetooth\u2026"
+                        "pairing" -> "Pairing\u2026 keep the headphones close to the TV"
+                        "connecting" -> "Connecting\u2026"
+                        "disconnecting" -> "Disconnecting\u2026"
+                        "removing" -> "Removing device\u2026"
+                        else -> null
+                    }
+                    val err = btError ?: bt.error
+                    if (busyText != null) {
+                        Text(
+                            text = busyText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Spacer(Modifier.height(6.dp))
+                    }
+                    if (err != null) {
+                        Text(
+                            text = err,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                        Spacer(Modifier.height(6.dp))
+                    }
+                    val connectedDev = bt.connected?.let { mac ->
+                        bt.devices.firstOrNull { it.address == mac }
+                    }
+                    if (bt.connected != null) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconTile(Icons.Filled.Headset)
+                            Spacer(Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = connectedDev?.name ?: bt.connected,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                Text(
+                                    text = "Connected \u00b7 Sound: Bluetooth headphones",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Text(
+                                    text = bt.battery?.let { "Battery $it%" }
+                                        ?: "Battery not available",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(18.dp)) {
+                            Text(
+                                text = "Disconnect",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.error,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable(enabled = bt.busy == null) {
+                                        state.btDisconnect(bt.connected)
+                                    }
+                                    .padding(horizontal = 4.dp, vertical = 8.dp),
+                            )
+                            Text(
+                                text = "Reconnect",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable(enabled = bt.busy == null) {
+                                        state.btReconnect(bt.connected)
+                                    }
+                                    .padding(horizontal = 4.dp, vertical = 8.dp),
+                            )
+                        }
+                    } else {
+                        Text(
+                            text = if (bt.enabled) "Sound: TV speakers \u00b7 No headphones connected"
+                            else "Sound: TV speakers",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    if (bt.enabled) {
+                        Spacer(Modifier.height(12.dp))
+                        SquirclePill(
+                            text = when {
+                                bt.scanning -> "Stop scan"
+                                bt.devices.isEmpty() -> "Scan for headphones"
+                                else -> "Scan again"
+                            },
+                            style = PillStyle.Secondary,
+                            enabled = bt.busy == null,
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = { state.btScan(!bt.scanning) },
+                        )
+                        if (bt.scanning) {
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                text = "Scanning for nearby audio devices\u2026",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        if (bt.devices.isEmpty()) {
+                            Text(
+                                text = "No audio devices yet. Put the headphones in pairing mode and tap Scan.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        } else {
+                            bt.devices.forEach { dev ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    IconTile(Icons.Filled.Headset)
+                                    Spacer(Modifier.width(10.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = dev.name,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                        )
+                                        Text(
+                                            text = when {
+                                                dev.connected -> "Connected"
+                                                dev.paired -> "Paired"
+                                                else -> "Nearby"
+                                            },
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                    val action = if (dev.connected) "Disconnect"
+                                        else if (dev.paired) "Connect" else "Pair"
+                                    Text(
+                                        text = action,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = if (dev.connected) MaterialTheme.colorScheme.error
+                                            else MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .clickable(enabled = bt.busy == null && !bt.scanning) {
+                                                when {
+                                                    dev.connected -> state.btDisconnect(dev.address)
+                                                    dev.paired -> state.btConnect(dev.address)
+                                                    else -> state.btPair(dev.address)
+                                                }
+                                            }
+                                            .padding(horizontal = 8.dp, vertical = 8.dp),
+                                    )
+                                    if (dev.paired && !dev.connected) {
+                                        Text(
+                                            text = "Forget",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .clickable(enabled = bt.busy == null) {
+                                                    state.btForget(dev.address)
+                                                }
+                                                .padding(horizontal = 8.dp, vertical = 8.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            text = "Pairing runs on the TV. While headphones are connected, sound plays only in the headphones and the TV keeps showing video. TV sound returns when you disconnect or switch Bluetooth off.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
         }
 
         Spacer(Modifier.height(24.dp))
@@ -173,7 +438,7 @@ fun SettingsScreen(
             SettingSwitchRow(
                 icon = Icons.Filled.Tv,
                 title = "Keep screen on",
-                subtitle = "Lane C (app capture) only",
+                subtitle = "Screen/app casting only",
                 checked = keepScreenOn,
                 onCheckedChange = { keepScreenOn = it },
             )
@@ -185,6 +450,9 @@ fun SettingsScreen(
         SectionTitle("Ambient idle")
         val ambientStatus by state.ambientStatus.collectAsState()
         val ambientError by state.ambientError.collectAsState()
+        val ambientPhotos by state.ambientPhotos.collectAsState()
+        val ambientPhotosAlbum by state.ambientPhotosAlbum.collectAsState()
+        var selectedPhotoAlbum by remember { mutableStateOf<String?>(null) }
         var newAlbumLink by remember { mutableStateOf("") }
         var newAlbumName by remember { mutableStateOf("") }
         var renameUrl by remember { mutableStateOf<String?>(null) }
@@ -326,6 +594,15 @@ fun SettingsScreen(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(8.dp))
                                     .clickable { state.removeAmbientAlbum(link.url) }
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                            )
+                            Text(
+                                text = "Photos",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable(onClick = onOpenPhotos)
                                     .padding(horizontal = 10.dp, vertical = 8.dp),
                             )
                         }
@@ -560,6 +837,7 @@ fun SettingsScreen(
         val settingsContext = LocalContext.current
         var appQuery by remember { mutableStateOf("") }
         var launchableApps by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
+        var appLimit by remember { mutableStateOf(10) }
         LaunchedEffect(Unit) {
             launchableApps = withContext(Dispatchers.Default) {
                 val pm = settingsContext.packageManager
@@ -581,7 +859,7 @@ fun SettingsScreen(
         Spacer(Modifier.height(10.dp))
         OutlinedTextField(
             value = appQuery,
-            onValueChange = { appQuery = it },
+            onValueChange = { appQuery = it; appLimit = 10 },
             label = { Text("Search apps") },
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
@@ -595,13 +873,14 @@ fun SettingsScreen(
             )
             Spacer(Modifier.height(8.dp))
         }
-        launchableApps
+        val filteredApps = launchableApps
             .filter {
                 appQuery.isBlank() ||
                     it.second.contains(appQuery, ignoreCase = true) ||
                     it.first.contains(appQuery, ignoreCase = true)
             }
-            .take(60)
+        filteredApps
+            .take(appLimit)
             .forEach { (pkg, label) ->
                 SettingSwitchRow(
                     icon = Icons.Filled.Apps,
@@ -609,9 +888,15 @@ fun SettingsScreen(
                     subtitle = pkg,
                     checked = pkg in whitelist,
                     onCheckedChange = { included -> state.setWhitelistPackage(pkg, included) },
+                    leading = { AppIconTile(pkg, label) },
                 )
                 Spacer(Modifier.height(6.dp))
             }
+        if (filteredApps.size > appLimit) {
+            TextButton(onClick = { appLimit += 20 }) { Text("Load more (${filteredApps.size - appLimit} left)") }
+        } else if (appLimit > 10 && filteredApps.isNotEmpty()) {
+            TextButton(onClick = { appLimit = 10 }) { Text("Show less") }
+        }
         Spacer(Modifier.height(6.dp))
         SettingSwitchRow(
             icon = Icons.Filled.VolumeOff,
@@ -637,26 +922,119 @@ fun SettingsScreen(
                 onCheckedChange = { diagnostics = it },
             )
             if (diagnostics) {
+                val ls = linkState
+                val laneText = when {
+                    videoLive -> "Lane C · video live"
+                    audioLive -> "Lane B · audio live"
+                    ls is LinkUiState.Playing -> "Link · TV player"
+                    ls is LinkUiState.WaitingPiAck -> "Link · waiting for TV"
+                    videoCasting || audioCasting -> "Connecting…"
+                    else -> "Idle (not casting)"
+                }
+                val streamText = when {
+                    videoLive -> "H.264 ${videoWidth}×${videoHeight} · $videoFrames frames sent"
+                    audioLive -> "AAC $audioBitrate kbps · $audioPackets frames sent"
+                    ls is LinkUiState.Playing -> ls.title.ifBlank { "Direct stream on Pi" }
+                    ls is LinkUiState.WaitingPiAck -> "Resolving/starting on Pi"
+                    videoCasting -> "Starting Lane C"
+                    audioCasting -> "Starting Lane B"
+                    else -> "—"
+                }
                 Spacer(Modifier.height(14.dp))
-                StatRow(label = "Lane", value = "— (not casting)")
+                StatRow(label = "State", value = laneText)
+                Spacer(Modifier.height(8.dp))
+                StatRow(label = "Stream", value = streamText)
                 Spacer(Modifier.height(8.dp))
                 StatRow(
                     label = "Receiver",
-                    value = pairedRow?.name ?: "None paired",
+                    value = pairedRow?.let { "${it.name} · ${it.host}" } ?: "None paired",
                 )
                 Spacer(Modifier.height(8.dp))
                 StatRow(
                     label = "Control",
                     value = when (controlStatus) {
                         ControlStatus.Connected -> "Connected" +
-                            (rttMs?.let { " · $it ms" } ?: "")
+                            (rttMs?.let { " · $it ms RTT" } ?: "")
                         ControlStatus.Connecting -> "Connecting…"
                         ControlStatus.Disconnected -> "Disconnected"
                     },
                 )
                 Spacer(Modifier.height(8.dp))
-                StatRow(label = "Control port", value = "8787")
+                StatRow(label = "Control port", value = pairedRow?.port?.toString() ?: "8787")
             }
+        }
+
+        Spacer(Modifier.height(24.dp))
+        SectionTitle("Device compatibility")
+        val compat = remember {
+            DeviceCompat.check(android.os.Build.VERSION.SDK_INT, android.os.Build.VERSION.RELEASE ?: "")
+        }
+        GlassCard(modifier = Modifier.fillMaxWidth()) {
+            StatRow(
+                label = "Android",
+                value = "${compat.release} (API ${compat.apiLevel})",
+            )
+            Spacer(Modifier.height(8.dp))
+            StatRow(
+                label = "App support",
+                value = if (compat.supported) "Supported" else "Not supported",
+            )
+            Spacer(Modifier.height(8.dp))
+            StatRow(
+                label = "Phone audio cast",
+                value = if (compat.audioCast) "Yes" else "Android 10+ only",
+            )
+            Spacer(Modifier.height(8.dp))
+            StatRow(
+                label = "Screen mirror",
+                value = if (compat.screenCast) "Yes" else "Not available",
+            )
+            Spacer(Modifier.height(8.dp))
+            StatRow(
+                label = "Live TV and movies",
+                value = if (compat.liveTv) "Yes" else "Not available",
+            )
+            Spacer(Modifier.height(8.dp))
+            StatRow(
+                label = "App list visibility",
+                value = if (compat.packageVisibilityQueries) "Android 11+ rules handled"
+                else "Always visible",
+            )
+            compat.notes.forEach { note ->
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = note,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+
+        Spacer(Modifier.height(24.dp))
+        SectionTitle("TV picture scale")
+        val scale by state.scaleState.collectAsState()
+        LaunchedEffect(Unit) { state.refreshScale() }
+        GlassCard(modifier = Modifier.fillMaxWidth()) {
+            StatRow(
+                label = "Global size",
+                value = "${scale?.globalPercent ?: 0}% (100% = normal)",
+            )
+            Spacer(Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TextButton(onClick = { state.adjustScale("global", -5) }) { Text("−") }
+                TextButton(onClick = { state.adjustScale("global", 5) }) { Text("+") }
+                TextButton(onClick = { state.resetScale("global") }) { Text("Reset") }
+            }
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = "Applies to YouTube links, web links and movies. While a Live TV channel plays, its own saved size is used instead.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
 
         Spacer(Modifier.height(24.dp))
@@ -700,9 +1078,43 @@ private fun IconTile(icon: ImageVector) {
     }
 }
 
+/** Real launcher icon for whitelist rows (loaded off main, 48 px). */
 @Composable
-private fun SettingRow(icon: ImageVector, title: String, subtitle: String) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
+private fun AppIconTile(pkg: String, label: String) {
+    val context = LocalContext.current
+    val bitmap by produceState<ImageBitmap?>(initialValue = null, pkg) {
+        value = withContext(Dispatchers.IO) {
+            runCatching {
+                context.packageManager.getApplicationIcon(pkg)
+                    .toBitmap(96, 96)
+                    .asImageBitmap()
+            }.getOrNull()
+        }
+    }
+    val bmp = bitmap
+    if (bmp != null) {
+        Box(
+            modifier = Modifier
+                .size(38.dp)
+                .clip(RoundedCornerShape(11.dp))
+                .background(Color(0xFF2A2A2C)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Image(
+                bitmap = bmp,
+                contentDescription = label,
+                contentScale = ContentScale.Fit,
+                modifier = Modifier.size(30.dp),
+            )
+        }
+    } else {
+        IconTile(Icons.Filled.Apps)
+    }
+}
+
+@Composable
+private fun SettingRow(icon: ImageVector, title: String, subtitle: String, onClick: (() -> Unit)? = null) {
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = if (onClick != null) Modifier.fillMaxWidth().clickable(onClick = onClick) else Modifier.fillMaxWidth()) {
         IconTile(icon)
         Spacer(Modifier.width(12.dp))
         Column {
@@ -727,6 +1139,7 @@ private fun SettingSwitchRow(
     subtitle: String,
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
+    leading: (@Composable () -> Unit)? = null,
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -737,7 +1150,7 @@ private fun SettingSwitchRow(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.weight(1f),
         ) {
-            IconTile(icon)
+            if (leading != null) leading() else IconTile(icon)
             Spacer(Modifier.width(12.dp))
             Column {
                 Text(

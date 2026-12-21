@@ -1,5 +1,7 @@
 package app.castpanel.ui.screens
 
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,11 +18,13 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.TvOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -30,7 +34,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -41,11 +47,14 @@ import app.castpanel.net.ControlStatus
 import app.castpanel.ui.CastPanelState
 import app.castpanel.ui.PairUiState
 import app.castpanel.ui.components.EmptyState
+import app.castpanel.ui.components.GlassCard
 import app.castpanel.ui.components.PillStyle
 import app.castpanel.ui.components.ReceiverChip
 import app.castpanel.ui.components.ReceiverState
 import app.castpanel.ui.components.SquirclePill
+import app.castpanel.ui.components.StatRow
 import app.castpanel.ui.theme.AccentRed
+import kotlinx.coroutines.delay
 
 /**
  * S2 — Receivers (PLAN.md §4.3), kept as the middle tab per the M1 gate
@@ -68,7 +77,28 @@ fun ReceiverSheetScreen(
     val pairUi by state.pairState.collectAsState()
     val selectedHost by state.selectedHost.collectAsState()
     val controlStatus by state.controlStatus.collectAsState()
+    val rttMs by state.lastRttMs.collectAsState()
+    val ambientStatus by state.ambientStatus.collectAsState()
+    val piStats by state.piStats.collectAsState()
+    val tvPreview by state.tvPreview.collectAsState()
+    val tvPreviewError by state.tvPreviewError.collectAsState()
+    val systemNotice by state.systemNotice.collectAsState()
+    val systemBusy by state.systemBusy.collectAsState()
+    var confirmReboot by remember { mutableStateOf(false) }
+    var confirmPowerOff by remember { mutableStateOf(false) }
     val pairedRow = rows.firstOrNull { it.paired }
+
+    // While Receivers is visible with a paired Pi: refresh dashboard data
+    // and one throttled TV preview frame every 6 s.
+    LaunchedEffect(pairedRow?.host) {
+        if (pairedRow != null) {
+            while (true) {
+                state.refreshAmbient()
+                state.refreshTvPreview()
+                delay(6_000)
+            }
+        }
+    }
 
     LaunchedEffect(pairUi, pairedRow) {
         if (pairUi is PairUiState.Idle && pairedRow != null) {
@@ -145,6 +175,185 @@ fun ReceiverSheetScreen(
                 )
                 Spacer(Modifier.height(4.dp))
             }
+        }
+
+        if (pairedRow != null) {
+            Spacer(Modifier.height(16.dp))
+            GlassCard(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "TV status",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        text = when (controlStatus) {
+                            ControlStatus.Connected -> "Connected"
+                            ControlStatus.Connecting -> "Connecting…"
+                            ControlStatus.Disconnected -> "Disconnected"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Spacer(Modifier.height(12.dp))
+                val preview = tvPreview
+                if (preview != null) {
+                    Image(
+                        bitmap = preview,
+                        contentDescription = "TV screen preview",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(170.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(Color(0xFF111113)),
+                    )
+                } else if (tvPreviewError != null) {
+                    Text(
+                        text = tvPreviewError!!,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    Text(
+                        text = "Loading TV preview…",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Spacer(Modifier.height(12.dp))
+                val amb = ambientStatus
+                StatRow(
+                    label = "TV screen",
+                    value = when (amb?.screen) {
+                        "ambient" -> "Ambient slideshow"
+                        "idle" -> "Pairing card"
+                        "audio" -> "Audio cast"
+                        "playing" -> "Casting video"
+                        "link" -> "Link playback"
+                        "connecting" -> "Connecting"
+                        null -> "—"
+                        "" -> "—"
+                        else -> amb?.screen ?: "—"
+                    },
+                )
+                Spacer(Modifier.height(8.dp))
+                StatRow(
+                    label = "Latency",
+                    value = rttMs?.let { "$it ms" } ?: "—",
+                )
+                Spacer(Modifier.height(8.dp))
+                StatRow(
+                    label = "Ambient",
+                    value = when {
+                        amb == null -> "—"
+                        amb.enabled -> "On · ${amb.photos} photos"
+                        else -> "Off (pairing card)"
+                    },
+                )
+                piStats?.let { s ->
+                    s.cpuTempC?.let {
+                        Spacer(Modifier.height(8.dp))
+                        StatRow(label = "Pi temperature", value = "%.1f °C".format(it))
+                    }
+                    s.throttled?.let {
+                        Spacer(Modifier.height(8.dp))
+                        StatRow(
+                            label = "Pi power",
+                            value = if (it == 0) "OK" else "Throttled (0x%X)".format(it),
+                        )
+                    }
+                    s.memUsedPercent?.let {
+                        Spacer(Modifier.height(8.dp))
+                        StatRow(label = "Pi memory", value = "%.0f %% used".format(it))
+                    }
+                }
+                Spacer(Modifier.height(14.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    SquirclePill(
+                        text = if (systemBusy == "clean_memory") "Cleaning…" else "Clean memory",
+                        style = PillStyle.Secondary,
+                        modifier = Modifier.weight(1f),
+                        enabled = controlStatus == ControlStatus.Connected && systemBusy == null,
+                        onClick = state::cleanPiMemory,
+                    )
+                    SquirclePill(
+                        text = if (systemBusy == "reboot") "Rebooting…" else "Reboot TV",
+                        style = PillStyle.Secondary,
+                        modifier = Modifier.weight(1f),
+                        enabled = controlStatus == ControlStatus.Connected && systemBusy == null,
+                        onClick = { confirmReboot = true },
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+                SquirclePill(
+                    text = if (systemBusy == "power_off") "Shutting down…" else "Power off TV",
+                    style = PillStyle.Secondary,
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = controlStatus == ControlStatus.Connected && systemBusy == null,
+                    onClick = { confirmPowerOff = true },
+                )
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = "Clean memory frees only unused cache; playback stays on. " +
+                        "Reboot stops the TV for about a minute. " +
+                        "Power off shuts the Pi down safely — switch off its power after it stops.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (systemNotice != null) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = systemNotice!!,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                }
+            }
+        }
+        if (confirmReboot) {
+            AlertDialog(
+                onDismissRequest = { confirmReboot = false },
+                title = { Text("Reboot TV?") },
+                text = {
+                    Text("The Pi will restart. TV playback stops and the phone reconnects when it is back.")
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        confirmReboot = false
+                        state.rebootPi()
+                    }) { Text("Reboot") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { confirmReboot = false }) { Text("Cancel") }
+                },
+            )
+        }
+        if (confirmPowerOff) {
+            AlertDialog(
+                onDismissRequest = { confirmPowerOff = false },
+                title = { Text("Power off TV?") },
+                text = {
+                    Text("The Pi will shut down safely. After it stops, you can switch off the power.")
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        confirmPowerOff = false
+                        state.powerOffPi()
+                    }) { Text("Power off") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { confirmPowerOff = false }) { Text("Cancel") }
+                },
+            )
         }
 
         Spacer(Modifier.height(24.dp))

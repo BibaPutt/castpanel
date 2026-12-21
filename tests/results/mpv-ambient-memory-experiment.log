@@ -1,0 +1,30 @@
+before: vf={'data': [{'name': 'fade', 'enabled': True, 'params': {'t': 'in', 'st': '0', 'd': '0.8'}}, {'name': 'fade', 'enabled': True, 'params': {'t': 'out', 'st': '7.2', 'd': '0.8'}}], 'request_id': 0, 'error': 'success'} hwdec={'data': ['v4l2m2m-copy'], 'request_id': 0, 'error': 'success'}
+2026-12-16 20:35:27 A_fade t=2.7s mpvRSS=301.9MB avail=409.1MB count=254 vf=[{"name": "fade", "enabled": true, "params": {"t": "in", "st": "0", "d": "0.8"}}, {"name": "fade", "enabled": true, "params": {"t": "out", "st": "7.2", "d": "0.8"}}] hwdec=['v4l2m2m-copy']
+2026-12-16 20:35:39 A_fade t=14.6s mpvRSS=301.9MB avail=428.9MB count=254 vf=[{"name": "fade", "enabled": true, "params": {"t": "in", "st": "0", "d": "0.8"}}, {"name": "fade", "enabled": true, "params": {"t": "out", "st": "7.2", "d": "0.8"}}] hwdec=['v4l2m2m-copy']
+2026-12-16 20:35:51 A_fade t=26.5s mpvRSS=301.9MB avail=429.4MB count=254 vf=[{"name": "fade", "enabled": true, "params": {"t": "in", "st": "0", "d": "0.8"}}, {"name": "fade", "enabled": true, "params": {"t": "out", "st": "7.2", "d": "0.8"}}] hwdec=['v4l2m2m-copy']
+2026-12-16 20:36:03 A_fade t=38.5s mpvRSS=301.9MB avail=429.6MB count=254 vf=[{"name": "fade", "enabled": true, "params": {"t": "in", "st": "0", "d": "0.8"}}, {"name": "fade", "enabled": true, "params": {"t": "out", "st": "7.2", "d": "0.8"}}] hwdec=['v4l2m2m-copy']
+2026-12-16 20:36:15 A_fade t=50.2s mpvRSS=301.9MB avail=429.5MB count=254 vf=[{"name": "fade", "enabled": true, "params": {"t": "in", "st": "0", "d": "0.8"}}, {"name": "fade", "enabled": true, "params": {"t": "out", "st": "7.2", "d": "0.8"}}] hwdec=['v4l2m2m-copy']
+2026-12-16 20:36:26 A_fade t=62.0s mpvRSS=301.9MB avail=429.3MB count=254 vf=[{"name": "fade", "enabled": true, "params": {"t": "in", "st": "0", "d": "0.8"}}, {"name": "fade", "enabled": true, "params": {"t": "out", "st": "7.2", "d": "0.8"}}] hwdec=['v4l2m2m-copy']
+2026-12-16 20:36:38 A_fade t=73.9s mpvRSS=301.9MB avail=428.5MB count=254 vf=[{"name": "fade", "enabled": true, "params": {"t": "in", "st": "0", "d": "0.8"}}, {"name": "fade", "enabled": true, "params": {"t": "out", "st": "7.2", "d": "0.8"}}] hwdec=['v4l2m2m-copy']
+2026-12-16 20:36:50 A_fade t=85.8s mpvRSS=301.9MB avail=430.0MB count=254 vf=[{"name": "fade", "enabled": true, "params": {"t": "in", "st": "0", "d": "0.8"}}, {"name": "fade", "enabled": true, "params": {"t": "out", "st": "7.2", "d": "0.8"}}] hwdec=['v4l2m2m-copy']
+clear vf: {'event': 'video-reconfig'}
+2026-12-16 20:37:01 B_no_vf t=97.1s mpvRSS=301.7MB avail=428.5MB count=254 vf=[] hwdec=['v4l2m2m-copy']
+2026-12-16 20:37:13 B_no_vf t=108.9s mpvRSS=301.7MB avail=428.4MB count=254 vf=[] hwdec=['v4l2m2m-copy']
+2026-12-16 20:37:25 B_no_vf t=120.8s mpvRSS=301.3MB avail=429.3MB count=254 vf=[] hwdec=['v4l2m2m-copy']
+2026-12-16 20:37:37 B_no_vf t=132.7s mpvRSS=301.7MB avail=429.0MB count=254 vf=[] hwdec=['v4l2m2m-copy']
+2026-12-16 20:37:49 B_no_vf t=144.7s mpvRSS=301.7MB avail=429.4MB count=254 vf=[] hwdec=['v4l2m2m-copy']
+2026-12-16 20:38:01 B_no_vf t=156.5s mpvRSS=301.7MB avail=429.0MB count=254 vf=[] hwdec=['v4l2m2m-copy']
+2026-12-16 20:38:13 B_no_vf t=168.4s mpvRSS=301.8MB avail=428.8MB count=254 vf=[] hwdec=['v4l2m2m-copy']
+2026-12-16 20:38:24 B_no_vf t=180.1s mpvRSS=301.8MB avail=429.1MB count=254 vf=[] hwdec=['v4l2m2m-copy']
+set hwdec no: {'request_id': 0, 'error': 'success'}
+2026-12-16 20:38:36 C_no_hwdec t=191.5s mpvRSS=301.8MB avail=427.7MB count=254 vf=[] hwdec=['no']
+2026-12-16 20:38:48 C_no_hwdec t=203.3s mpvRSS=301.8MB avail=427.7MB count=254 vf=[] hwdec=['no']
+2026-12-16 20:39:00 C_no_hwdec t=215.3s mpvRSS=301.5MB avail=426.8MB count=254 vf=[] hwdec=['no']
+2026-12-16 20:39:11 C_no_hwdec t=227.2s mpvRSS=302.0MB avail=428.9MB count=254 vf=[] hwdec=['no']
+2026-12-16 20:39:23 C_no_hwdec t=239.1s mpvRSS=302.0MB avail=428.9MB count=254 vf=[] hwdec=['no']
+2026-12-16 20:39:35 C_no_hwdec t=250.9s mpvRSS=302.0MB avail=428.4MB count=254 vf=[] hwdec=['no']
+2026-12-16 20:39:47 C_no_hwdec t=262.7s mpvRSS=302.0MB avail=429.0MB count=254 vf=[] hwdec=['no']
+2026-12-16 20:39:59 C_no_hwdec t=274.4s mpvRSS=302.0MB avail=428.3MB count=254 vf=[] hwdec=['no']
+restore hwdec: {'request_id': 0, 'error': 'success'}
+restore vf: {'event': 'video-reconfig'}
+wrote C:\Users\purpo\Documents\Anubis\project\castpanel\tests\results\mpv-ambient-memory-experiment.csv (24 samples)

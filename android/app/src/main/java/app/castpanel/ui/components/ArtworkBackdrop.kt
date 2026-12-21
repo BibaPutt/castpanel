@@ -1,15 +1,26 @@
 package app.castpanel.ui.components
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.BlurredEdgeTreatment
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.blur
+import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import android.graphics.Bitmap
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.unit.dp
 import app.castpanel.ui.theme.Surface
 
 /**
@@ -22,11 +33,41 @@ import app.castpanel.ui.theme.Surface
 fun ArtworkBackdrop(
     modifier: Modifier = Modifier,
     artColors: List<Color> = emptyList(),
+    artwork: ImageBitmap? = null,
     content: @Composable BoxScope.() -> Unit = {},
 ) {
     val surface = MaterialTheme.colorScheme.surface
+    // Heavy blur wash: shrink the sleeve to 24x24 first (smooth at any
+    // API level, cheap), then apply a strong Gaussian blur. No shapes
+    // from the cover stay readable behind the UI text.
+    val washArt = remember(artwork) {
+        artwork?.let { bmp ->
+            try {
+                val small = Bitmap.createScaledBitmap(
+                    bmp.asAndroidBitmap(), 24, 24, true,
+                )
+                small.asImageBitmap()
+            } catch (_: Throwable) {
+                bmp
+            }
+        }
+    }
     Box(modifier = modifier) {
-        if (artColors.isEmpty()) {
+        if (washArt != null) {
+            Image(
+                bitmap = washArt,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .blur(80.dp, BlurredEdgeTreatment.Unbounded)
+                    .alpha(0.85f),
+            )
+            // Darker scrim so white text stays easy to read.
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                drawRect(Color.Black.copy(alpha = 0.58f))
+            }
+        } else if (artColors.isEmpty()) {
             Canvas(modifier = Modifier.fillMaxSize()) {
                 drawRect(surface)
             }

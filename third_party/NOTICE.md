@@ -21,6 +21,7 @@ code and no fonts were taken from it.
 | vitRemote | MIT | Remote transport retry behaviour (WH020) |
 | centuryplay / AriaCast / KDE Connect | various (read-only) | Receiver discovery / pairing UX |
 | jupiter / ScreenStream / droidremote / ScreenCast | various (read-only) | Lane C capture/envelope |
+| Prism TV (vichu259/prism-tv) | MIT | Live TV patterns (ideas only, no code copied): streaming M3U line parser rules (`#EXTINF` title after last comma, `group-title`, `#EXTGRP`), HLS -> next-URL fallback order, bounded retry counts, friendly HTTP/decoder error text, playlist freshness cache. Implemented in `pi/iptv.py`, `pi/receiverd.py` (`_live_worker`, `_live_recover`, `_codec_warning`) and the Android Live TV tab |
 
 ## Runtime dependencies (linked, not vendored)
 

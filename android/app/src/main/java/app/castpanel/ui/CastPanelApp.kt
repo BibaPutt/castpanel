@@ -2,6 +2,7 @@ package app.castpanel.ui
 
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -15,13 +16,23 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Cast
+import androidx.compose.material.icons.filled.LiveTv
+import androidx.compose.material.icons.filled.MusicNote
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Lightbulb
+import androidx.compose.material.icons.filled.SettingsRemote
 import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -29,6 +40,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -37,20 +49,30 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import app.castpanel.ui.screens.HomeScreen
+import app.castpanel.ui.screens.AmbientPhotosScreen
+import app.castpanel.ui.screens.LiveTvScreen
 import app.castpanel.ui.screens.ReceiverSheetScreen
 import app.castpanel.ui.screens.SettingsScreen
+import app.castpanel.ui.screens.LedPanelScreen
+import app.castpanel.ui.screens.TvRemoteScreen
 import app.castpanel.ui.theme.CastPanelTheme
 import app.castpanel.ui.theme.rememberReducedMotion
 
 private enum class Tab(val label: String, val icon: ImageVector) {
     Home("Cast", Icons.Filled.Cast),
+    LiveTv("Live TV", Icons.Filled.LiveTv),
+    Remote("Remote", Icons.Filled.SettingsRemote),
     Receivers("Receivers", Icons.Filled.Tv),
     Settings("Settings", Icons.Filled.Settings),
+    Photos("Photos", Icons.Filled.PhotoLibrary),
+    LedPanel("LED Panel", Icons.Filled.Lightbulb),
 }
 
 /**
@@ -83,8 +105,19 @@ fun CastPanelApp(
 
     DisposableEffect(state) {
         state.start()
-        onDispose { state.stop() }
+        onDispose { state.shutdown() }
     }
+
+    val nowPlaying by state.nowPlaying.collectAsState()
+    val artwork by state.artwork.collectAsState()
+    val watchStatus by state.watchStatus.collectAsState()
+    val linkState by state.linkState.collectAsState()
+    val controlTarget by state.controlTarget.collectAsState()
+    val mediaAccess by state.mediaAccess.collectAsState()
+    val showMini = tab != Tab.Home && (
+        nowPlaying.hasSession || controlTarget == ControlTarget.Pi ||
+            linkState is LinkUiState.Playing
+        )
 
     // Cap content width so wide (1280x800) windows stay a centered panel
     // instead of stretching the phone layout edge to edge.
@@ -100,7 +133,8 @@ fun CastPanelApp(
             modifier = Modifier
                 .widthIn(max = 640.dp)
                 .fillMaxSize()
-                .statusBarsPadding(),
+                .statusBarsPadding()
+                .imePadding(),
         ) {
             Box(modifier = Modifier.weight(1f)) {
                 Crossfade(
@@ -114,12 +148,128 @@ fun CastPanelApp(
                             onOpenReceivers = { tab = Tab.Receivers },
                             onOpenSettings = { tab = Tab.Settings },
                         )
+                        Tab.LiveTv -> LiveTvScreen(
+                            state = state,
+                            onOpenRemote = { tab = Tab.Remote },
+                        )
+                        Tab.Remote -> TvRemoteScreen(state = state)
                         Tab.Receivers -> ReceiverSheetScreen(state = state)
-                        Tab.Settings -> SettingsScreen(state = state)
+                        Tab.Settings -> SettingsScreen(state = state, onOpenPhotos = { tab = Tab.Photos }, onOpenLedPanel = { tab = Tab.LedPanel })
+                        Tab.Photos -> AmbientPhotosScreen(state = state, onBack = { tab = Tab.Settings })
+                        Tab.LedPanel -> LedPanelScreen(state = state, onBack = { tab = Tab.Settings })
                     }
                 }
             }
+            if (showMini) {
+                MiniPlayerBar(
+                    artwork = artwork,
+                    title = when {
+                        controlTarget == ControlTarget.Pi ->
+                            watchStatus?.title?.ifBlank { "TV player" } ?: "TV player"
+                        linkState is LinkUiState.Playing ->
+                            (linkState as LinkUiState.Playing).title.ifBlank { "TV player" }
+                        else -> nowPlaying.title.ifBlank { "Now playing" }
+                    },
+                    subtitle = when {
+                        controlTarget == ControlTarget.Pi ->
+                            if (watchStatus == null) "Syncing with TV…"
+                            else if (watchStatus?.paused == false) "Playing on TV" else "Paused on TV"
+                        linkState is LinkUiState.Playing -> "Playing on TV"
+                        else -> nowPlaying.artist.ifBlank { nowPlaying.appLabel }
+                    },
+                    isPlaying = if (controlTarget == ControlTarget.Pi) {
+                        watchStatus?.paused == false
+                    } else nowPlaying.isPlaying,
+                    toggleEnabled = if (controlTarget == ControlTarget.Pi) {
+                        watchStatus != null
+                    } else nowPlaying.hasSession && mediaAccess,
+                    onOpen = { tab = Tab.Home },
+                    onToggle = {
+                        if (controlTarget == ControlTarget.Pi) state.watchTogglePlay()
+                        else state.transportToggle()
+                    },
+                )
+            }
             BottomBar(current = tab, onSelect = { tab = it })
+        }
+    }
+}
+
+/** Compact now-playing bar shown on Receivers and Settings tabs. */
+@Composable
+private fun MiniPlayerBar(
+    artwork: ImageBitmap?,
+    title: String,
+    subtitle: String,
+    isPlaying: Boolean,
+    toggleEnabled: Boolean,
+    onOpen: () -> Unit,
+    onToggle: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp)
+            .clip(RoundedCornerShape(18.dp))
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .clickable(onClick = onOpen)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(42.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(Color(0xFF2A2A2C)),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (artwork != null) {
+                Image(
+                    bitmap = artwork,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else {
+                Icon(
+                    imageVector = Icons.Filled.MusicNote,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(22.dp),
+                )
+            }
+        }
+        Spacer(Modifier.width(10.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+            )
+            if (subtitle.isNotBlank()) {
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                )
+            }
+        }
+        Box(
+            modifier = Modifier
+                .size(42.dp)
+                .clip(CircleShape)
+                .clickable(enabled = toggleEnabled, onClick = onToggle),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                contentDescription = if (isPlaying) "Pause" else "Play",
+                tint = if (toggleEnabled) MaterialTheme.colorScheme.onSurface
+                else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(28.dp),
+            )
         }
     }
 }
@@ -147,7 +297,7 @@ private fun BottomBar(current: Tab, onSelect: (Tab) -> Unit) {
             horizontalArrangement = Arrangement.SpaceEvenly,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Tab.entries.forEach { destination ->
+            Tab.entries.filter { it != Tab.Photos && it != Tab.LedPanel }.forEach { destination ->
                 val selected = destination == current
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,

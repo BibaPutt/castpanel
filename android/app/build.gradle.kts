@@ -34,6 +34,7 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
+        isCoreLibraryDesugaringEnabled = true
     }
     kotlinOptions {
         jvmTarget = "17"
@@ -69,8 +70,11 @@ dependencies {
     // M1: HTTP pairing + WebSocket control (PLAN.md §7), coroutines for state.
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     // Lane AF-2 (PLAN SS6.5): phone-side YouTube link resolver, pinned.
-    implementation("com.github.TeamNewPipe:NewPipeExtractor:v0.27.1")
+    implementation("com.github.TeamNewPipe:NewPipeExtractor:v0.27.1") {
+        exclude(group = "org.mozilla", module = "rhino-engine")
+    }
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs_nio:2.1.5")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

@@ -5,7 +5,7 @@ U10 (RTSP parser robustness), U07 (mpv argv safety), I02-source (no
 createVirtualDisplay in audio path; AudioRecord only after startForeground).
 
 Runs under pytest or plain python3. U10 needs the live Pi (env
-CASTPANEL_PI_HOST, default 192.168.0.109) and skips when unreachable.
+CASTPANEL_PI_HOST, default 192.168.1.17) and skips when unreachable.
 """
 import importlib.util
 import itertools
@@ -19,7 +19,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 RECEIVERD_PATH = HERE.parents[1] / "pi" / "receiverd.py"
 ANDROID_CAPTURE = HERE.parents[1] / "android" / "app" / "src" / "main" / "java" / "app" / "castpanel" / "capture"
-PI_HOST = os.environ.get("CASTPANEL_PI_HOST", "192.168.0.109")
+PI_HOST = os.environ.get("CASTPANEL_PI_HOST", "192.168.1.17")
 RTSP_PORT = 8654
 
 

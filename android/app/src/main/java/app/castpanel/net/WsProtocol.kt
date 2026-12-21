@@ -47,6 +47,10 @@ internal object WsProtocol {
             .put("bitrate", bitrateBps)
             .put("artworkB64", artworkB64 ?: "")
 
+    /** Split artwork frame: keeps large Base64 JPEG off the metadata path. */
+    fun artwork(artworkB64: String): JSONObject =
+        JSONObject().put("type", "artwork").put("artworkB64", artworkB64)
+
     /** Pi -> phone direction (documented here so both sides share one schema). */
     fun mediaKey(key: String): JSONObject =
         JSONObject().put("type", "media_key").put("key", key)
@@ -67,6 +71,7 @@ internal object WsProtocol {
         bitrateKbps: Int = 0,
         resumePos: Double = 0.0,
         reresolve: Boolean = false,
+        isLive: Boolean = false,
     ): JSONObject {
         val media = JSONObject()
             .put("url", url)
@@ -78,6 +83,7 @@ internal object WsProtocol {
         if (bitrateKbps > 0) media.put("bitrateKbps", bitrateKbps)
         if (resumePos > 0.0) media.put("resumePos", resumePos)
         if (reresolve) media.put("reresolve", true)
+        if (isLive) media.put("isLive", true)
         if (skipSegments.isNotEmpty()) {
             val arr = org.json.JSONArray()
             skipSegments.forEach { (s, e) ->
@@ -95,6 +101,14 @@ internal object WsProtocol {
     }
 
     fun sessionStop(): JSONObject = JSONObject().put("type", "session.stop")
+
+    /** Website / direct link fallback: the Pi resolves the page (yt-dlp) and plays it. */
+    fun webPlay(url: String): JSONObject =
+        JSONObject().put("type", "web.play").put("url", url)
+
+    fun webStop(): JSONObject = JSONObject().put("type", "web.stop")
+
+    fun iptvStop(): JSONObject = JSONObject().put("type", "iptv.stop")
 
     fun sessionCommand(action: String): JSONObject =
         JSONObject().put("type", "session.command").put("action", action)
@@ -115,4 +129,8 @@ internal object WsProtocol {
 
     fun commandVolume(value: Int): JSONObject =
         sessionCommand("volume").put("value", value)
+
+    /** Pi system actions: "clean_memory" | "reboot" | "power_off". */
+    fun systemAction(action: String): JSONObject =
+        JSONObject().put("type", "system").put("action", action)
 }

@@ -22,6 +22,13 @@ data class AmbientLink(
     val error: String?,
 )
 
+data class AmbientPhoto(
+    val id: String,
+    val dateMs: Long?,
+    val width: Int?,
+    val height: Int?,
+)
+
 data class AmbientStatus(
     val enabled: Boolean,
     /** Albums ticked to play now; empty = all albums mixed. */
@@ -36,6 +43,9 @@ data class AmbientStatus(
     val refreshing: Boolean,
     val progressDone: Int,
     val progressTotal: Int,
+    /** Pi TV state: screen = ambient|idle|audio|playing|link|connecting. */
+    val screen: String = "",
+    val phase: String = "",
 )
 
 /** Whole-Pi snapshot from GET /health "piStats" (receiverd _pi_stats). */
@@ -95,6 +105,63 @@ class AmbientClient(
             }
         }.onFailure { Log.w(TAG, "ambient post to $host:$port failed", it) }.getOrNull()
 
+    fun deletePhoto(host: String, port: Int, album: String, id: String): Boolean =
+        runCatching {
+            val body = JSONObject()
+                .put("action", "delete_photo")
+                .put("album", album)
+                .put("id", id)
+            val request = Request.Builder()
+                .url("http://$host:$port/ambient")
+                .post(body.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+            http.newCall(request).execute().use { it.isSuccessful }
+        }.onFailure { Log.w(TAG, "ambient delete from $host:$port failed", it) }
+            .getOrDefault(false)
+
+    fun fetchAlbumPhotos(host: String, port: Int, album: String): List<AmbientPhoto>? =
+        runCatching {
+            val url = "http://$host:$port/ambient/photos?album=" +
+                java.net.URLEncoder.encode(album, "UTF-8")
+            val request = Request.Builder().url(url).get().build()
+            http.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return@use null
+                val rows = JSONObject(response.body?.string().orEmpty())
+                    .optJSONArray("photos") ?: JSONArray()
+                (0 until rows.length()).mapNotNull { i ->
+                    val row = rows.optJSONObject(i) ?: return@mapNotNull null
+                    AmbientPhoto(
+                        id = row.optString("id"),
+                        dateMs = if (row.isNull("dateMs")) null else row.optLong("dateMs"),
+                        width = if (row.isNull("width")) null else row.optInt("width"),
+                        height = if (row.isNull("height")) null else row.optInt("height"),
+                    )
+                }
+            }
+        }.onFailure { Log.w(TAG, "ambient album photos from $host:$port failed", it) }
+            .getOrNull()
+
+    fun fetchPhotoThumbnail(host: String, port: Int, album: String, id: String): ByteArray? =
+        fetchPhotoBytes(host, port, album, id, thumbnail = true)
+
+    fun fetchPhotoOriginal(host: String, port: Int, album: String, id: String): ByteArray? =
+        fetchPhotoBytes(host, port, album, id, thumbnail = false)
+
+    private fun fetchPhotoBytes(host: String, port: Int, album: String, id: String,
+                                thumbnail: Boolean): ByteArray? =
+        runCatching {
+            val enc = { s: String -> java.net.URLEncoder.encode(s, "UTF-8") }
+            val path = if (thumbnail) "/ambient/photo.jpg" else "/ambient/photo-full.jpg"
+            val url = "http://$host:$port$path?album=${enc(album)}&id=${enc(id)}"
+            val request = Request.Builder().url(url).get().build()
+            http.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) null
+                else response.body?.bytes()?.takeIf {
+                    it.size in 1..(if (thumbnail) 500_000 else 25_000_000)
+                }
+            }
+        }.onFailure { Log.w(TAG, "ambient photo thumbnail failed", it) }.getOrNull()
+
     fun fetchPiStats(host: String, port: Int): PiStats? =
         runCatching {
             val request = Request.Builder()
@@ -133,6 +200,19 @@ class AmbientClient(
                 }
             }
         }.onFailure { Log.w(TAG, "pi stats from $host:$port failed", it) }.getOrNull()
+
+    /** TV frame preview JPEG (GET /screen.jpg), throttled on the Pi. */
+    fun fetchScreenPreview(host: String, port: Int): ByteArray? =
+        runCatching {
+            val request = Request.Builder()
+                .url("http://$host:$port/screen.jpg")
+                .header("Cache-Control", "no-store")
+                .get().build()
+            http.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) null
+                else response.body?.bytes()?.takeIf { it.isNotEmpty() && it.size < 2_000_000 }
+            }
+        }.onFailure { Log.w(TAG, "screen preview from $host:$port failed", it) }.getOrNull()
 
     fun fetchPiTemp(host: String, port: Int): Double? =
         runCatching {
@@ -192,6 +272,8 @@ class AmbientClient(
             refreshing = json.optBoolean("refreshing"),
             progressDone = progress?.optInt("done") ?: 0,
             progressTotal = progress?.optInt("total") ?: 0,
+            screen = json.optString("screen"),
+            phase = json.optString("phase"),
         )
     }
 

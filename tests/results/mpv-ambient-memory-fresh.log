@@ -1,0 +1,38 @@
+killed mpv pid=26961; waiting for fresh ambient
+fresh mpv pid=29725 ready
+before: vf={'data': [], 'request_id': 0, 'error': 'success'} hwdec={'data': ['v4l2m2m-copy'], 'request_id': 0, 'error': 'success'}
+2026-12-16 20:54:27 A_fade t=2.9s mpvRSS=190.9MB avail=501.5MB count=254 vf=[] hwdec=['v4l2m2m-copy']
+2026-12-16 20:54:39 A_fade t=14.8s mpvRSS=211.9MB avail=496.7MB count=254 vf=[] hwdec=['v4l2m2m-copy']
+2026-12-16 20:54:50 A_fade t=26.7s mpvRSS=224.5MB avail=470.9MB count=254 vf=[] hwdec=['v4l2m2m-copy']
+2026-12-16 20:55:02 A_fade t=38.6s mpvRSS=225.8MB avail=490.2MB count=254 vf=[] hwdec=['v4l2m2m-copy']
+2026-12-16 20:55:14 A_fade t=50.4s mpvRSS=228.9MB avail=486.8MB count=254 vf=[] hwdec=['v4l2m2m-copy']
+2026-12-16 20:55:26 A_fade t=62.0s mpvRSS=229.1MB avail=488.6MB count=254 vf=[] hwdec=['v4l2m2m-copy']
+2026-12-16 20:55:37 A_fade t=73.7s mpvRSS=239.7MB avail=477.2MB count=254 vf=[] hwdec=['v4l2m2m-copy']
+2026-12-16 20:55:49 A_fade t=85.5s mpvRSS=241.1MB avail=475.4MB count=254 vf=[] hwdec=['v4l2m2m-copy']
+2026-12-16 20:56:01 A_fade t=97.4s mpvRSS=242.8MB avail=473.4MB count=254 vf=[] hwdec=['v4l2m2m-copy']
+2026-12-16 20:56:13 A_fade t=109.3s mpvRSS=243.1MB avail=474.6MB count=254 vf=[] hwdec=['v4l2m2m-copy']
+clear vf: {'event': 'video-reconfig'}
+2026-12-16 20:56:24 B_no_vf t=120.5s mpvRSS=243.0MB avail=474.0MB count=254 vf=[] hwdec=['v4l2m2m-copy']
+2026-12-16 20:56:36 B_no_vf t=132.3s mpvRSS=243.1MB avail=474.9MB count=254 vf=[] hwdec=['v4l2m2m-copy']
+2026-12-16 20:56:48 B_no_vf t=144.3s mpvRSS=242.5MB avail=473.2MB count=254 vf=[] hwdec=['v4l2m2m-copy']
+2026-12-16 20:57:00 B_no_vf t=156.1s mpvRSS=243.1MB avail=474.2MB count=254 vf=[] hwdec=['v4l2m2m-copy']
+2026-12-16 20:57:12 B_no_vf t=168.0s mpvRSS=243.1MB avail=473.2MB count=254 vf=[] hwdec=['v4l2m2m-copy']
+2026-12-16 20:57:24 B_no_vf t=179.8s mpvRSS=243.6MB avail=472.9MB count=254 vf=[] hwdec=['v4l2m2m-copy']
+2026-12-16 20:57:35 B_no_vf t=191.7s mpvRSS=243.7MB avail=473.1MB count=254 vf=[] hwdec=['v4l2m2m-copy']
+2026-12-16 20:57:47 B_no_vf t=203.5s mpvRSS=243.7MB avail=472.2MB count=254 vf=[] hwdec=['v4l2m2m-copy']
+2026-12-16 20:57:59 B_no_vf t=215.2s mpvRSS=243.7MB avail=472.6MB count=254 vf=[] hwdec=['v4l2m2m-copy']
+2026-12-16 20:58:11 B_no_vf t=227.0s mpvRSS=243.8MB avail=453.6MB count=254 vf=[] hwdec=['v4l2m2m-copy']
+set hwdec no: {'request_id': 0, 'error': 'success'}
+2026-12-16 20:58:22 C_no_hwdec t=238.3s mpvRSS=243.8MB avail=472.3MB count=254 vf=[] hwdec=['no']
+2026-12-16 20:58:34 C_no_hwdec t=250.2s mpvRSS=243.8MB avail=472.6MB count=254 vf=[] hwdec=['no']
+2026-12-16 20:58:46 C_no_hwdec t=262.2s mpvRSS=243.3MB avail=472.8MB count=254 vf=[] hwdec=['no']
+2026-12-16 20:58:58 C_no_hwdec t=274.1s mpvRSS=243.8MB avail=472.9MB count=254 vf=[] hwdec=['no']
+2026-12-16 20:59:10 C_no_hwdec t=286.0s mpvRSS=243.8MB avail=472.6MB count=254 vf=[] hwdec=['no']
+2026-12-16 20:59:22 C_no_hwdec t=297.8s mpvRSS=243.8MB avail=472.8MB count=254 vf=[] hwdec=['no']
+2026-12-16 20:59:34 C_no_hwdec t=310.0s mpvRSS=243.9MB avail=472.3MB count=254 vf=[] hwdec=['no']
+2026-12-16 20:59:46 C_no_hwdec t=321.9s mpvRSS=243.9MB avail=472.8MB count=254 vf=[] hwdec=['no']
+2026-12-16 20:59:58 C_no_hwdec t=333.8s mpvRSS=243.9MB avail=472.5MB count=254 vf=[] hwdec=['no']
+2026-12-16 21:00:09 C_no_hwdec t=345.5s mpvRSS=255.0MB avail=461.9MB count=254 vf=[] hwdec=['no']
+restore hwdec: {'request_id': 0, 'error': 'success'}
+restore vf: {'event': 'video-reconfig'}
+wrote tests\results\mpv-ambient-memory-fresh.csv (30 samples)

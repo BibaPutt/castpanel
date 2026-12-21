@@ -1,0 +1,10 @@
+t=0s android_pss=275.3MB pi_used=358.2/855.1MB mpv_rss=216.5MB recv_rss=36.5MB mpv_count=1 screen=ambient phase=AMBIENT_ACTIVE thr=0x50005
+t=32s android_pss=270.9MB pi_used=354.6/855.1MB mpv_rss=218.2MB recv_rss=36.5MB mpv_count=1 screen=ambient phase=AMBIENT_ACTIVE thr=0x50005
+t=64s android_pss=270.5MB pi_used=355.9/855.1MB mpv_rss=218.2MB recv_rss=36.5MB mpv_count=1 screen=ambient phase=AMBIENT_ACTIVE thr=0x50005
+t=94s android_pss=270.6MB pi_used=357.3/855.1MB mpv_rss=219.8MB recv_rss=36.5MB mpv_count=1 screen=ambient phase=AMBIENT_ACTIVE thr=0x50005
+t=125s android_pss=270.6MB pi_used=373.4/855.1MB mpv_rss=230.9MB recv_rss=36.5MB mpv_count=1 screen=ambient phase=AMBIENT_ACTIVE thr=0x50005
+t=157s android_pss=270.6MB pi_used=370.3/855.1MB mpv_rss=232.5MB recv_rss=36.5MB mpv_count=1 screen=ambient phase=AMBIENT_ACTIVE thr=0x50005
+t=188s android_pss=270.6MB pi_used=371.0/855.1MB mpv_rss=233.0MB recv_rss=36.5MB mpv_count=1 screen=ambient phase=AMBIENT_ACTIVE thr=0x50005
+t=219s android_pss=270.6MB pi_used=372.9/855.1MB mpv_rss=233.3MB recv_rss=36.5MB mpv_count=1 screen=ambient phase=AMBIENT_ACTIVE thr=0x50005
+t=250s android_pss=270.6MB pi_used=371.1/855.1MB mpv_rss=233.3MB recv_rss=36.5MB mpv_count=1 screen=ambient phase=AMBIENT_ACTIVE thr=0x50005
+wrote tests\results\memory-p0-long.csv (9 samples)

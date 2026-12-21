@@ -19,7 +19,7 @@ import paramiko
 
 HERE = Path(__file__).resolve().parent
 RESULTS = HERE.parent / "results" / "wh017-batch2.json"
-PI = "192.168.0.109"
+PI = "192.168.1.17"
 PHONE = "ZF6226X65K"
 API = "http://127.0.0.1:8791"
 TOKEN = Path("C:/Users/purpo/AppData/Local/Temp/apitoken-phone.txt").read_text().strip()

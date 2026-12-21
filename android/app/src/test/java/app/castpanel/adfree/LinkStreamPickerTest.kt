@@ -34,6 +34,7 @@ class LinkStreamPickerTest {
             hlsUrl = "http://x/live.m3u8",
             dashMpdUrl = null,
             isLive = false,
+            maxHeight = 1080,
         )
         val link = (result as ResolveResult.Success).link
         assertEquals("http://x/1080", link.videoUrl)
@@ -59,11 +60,29 @@ class LinkStreamPickerTest {
             hlsUrl = null,
             dashMpdUrl = null,
             isLive = false,
+            maxHeight = 1080,
         )
         val link = (result as ResolveResult.Success).link
         assertEquals("http://x/v1080mp4", link.videoUrl)
         assertEquals("http://x/a160", link.audioUrl)
         assertFalse(link.muxed)
+    }
+
+    @Test
+    fun `higher adaptive video beats low resolution muxed stream`() {
+        val result = LinkStreamPicker.pick(
+            title = "T",
+            muxed = listOf(cand(url = "http://x/muxed144", muxed = true,
+                height = 144, bitrateKbps = 80)),
+            videoOnly = listOf(cand(url = "http://x/video720", height = 720)),
+            audio = listOf(cand(url = "http://x/audio", isAudio = true,
+                format = "m4a", height = 0)),
+            hlsUrl = null, dashMpdUrl = null, isLive = false,
+        )
+        val link = (result as ResolveResult.Success).link
+        assertEquals("http://x/video720", link.videoUrl)
+        assertEquals("http://x/audio", link.audioUrl)
+        assertEquals(720, link.rungHeight)
     }
 
     @Test
@@ -97,8 +116,9 @@ class LinkStreamPickerTest {
             videoOnly = emptyList(), audio = emptyList(),
             hlsUrl = "http://x/live.m3u8", dashMpdUrl = null, isLive = true,
         )
-        assertTrue(live is ResolveResult.Failed)
-        assertTrue((live as ResolveResult.Failed).reason.contains("live"))
+        assertTrue(live is ResolveResult.Success)
+        assertEquals("http://x/live.m3u8", (live as ResolveResult.Success).link.videoUrl)
+        assertTrue(live.link.isLive)
     }
 
     @Test
@@ -151,7 +171,7 @@ class LinkStreamPickerTest {
             "T", emptyList(),
             listOf(cand(url = "http://x/1080p60", height = 1080, fps = 60, bitrateKbps = 12000)),
             listOf(audio),
-            hlsUrl = null, dashMpdUrl = null, isLive = false,
+            hlsUrl = null, dashMpdUrl = null, isLive = false, maxHeight = 1080,
         )
         assertEquals("http://x/1080p60", (only60 as ResolveResult.Success).link.videoUrl)
     }
@@ -184,6 +204,15 @@ class LinkStreamPickerTest {
         assertTrue(isYouTubeLink("https://music.youtube.com/watch?v=abc"))
         assertFalse(isYouTubeLink("https://example.com/movie.mp4"))
         assertFalse(isYouTubeLink("https://notyoutube.com/watch?v=abc"))
+    }
+
+    @Test
+    fun `direct media urls vs web pages`() {
+        assertTrue(isDirectMediaUrl("https://example.com/movie.mp4"))
+        assertTrue(isDirectMediaUrl("https://example.com/live/master.m3u8?t=1"))
+        assertTrue(isDirectMediaUrl("https://rr1.googlevideo.com/videoplayback?itag=137"))
+        assertFalse(isDirectMediaUrl("https://www.desicinemas.si/movies/main-vaapas-aaunga-dow/"))
+        assertFalse(isDirectMediaUrl("https://example.com/watch?v=abc"))
     }
 
     @Test

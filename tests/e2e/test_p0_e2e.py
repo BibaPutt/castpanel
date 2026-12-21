@@ -10,7 +10,7 @@ Long tests are opt-in via env:
   CASTPANEL_LOCK_SEC=600     lock duration for T-21
   CASTPANEL_QUICK=1          skip long polls (CI smoke)
 
-Env: CASTPANEL_PI_HOST (192.168.0.109), CASTPANEL_PI_USER/PASS (cast/cast),
+Env: CASTPANEL_PI_HOST (192.168.1.17), CASTPANEL_PI_USER/PASS (cast/cast),
 CASTPANEL_SERIAL (optional adb serial), CASTPANEL_API_TOKEN (else extracted
 via run-as from the debug build), CASTPANEL_EMU_SERIAL (T-13 target).
 
@@ -32,7 +32,7 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 
-PI_HOST = os.environ.get("CASTPANEL_PI_HOST", "192.168.0.109")
+PI_HOST = os.environ.get("CASTPANEL_PI_HOST", "192.168.1.17")
 PI_USER = os.environ.get("CASTPANEL_PI_USER", "cast")
 PI_PASS = os.environ.get("CASTPANEL_PI_PASS", "cast")
 PI_HTTP = f"http://{PI_HOST}:8787"

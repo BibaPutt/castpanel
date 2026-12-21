@@ -46,28 +46,24 @@ else
     echo "SKIP rpi-resize-swap-file masking (rootfs only ${ROOT_MB:-?} MiB)"
 fi
 
-# 4) Bluetooth hardware: CastPanel never uses BT (no paired devices,
-#    no BT in receiverd). disable-bt frees the UART and boot time.
-#    Guarded: skipped entirely if anything is paired or bluetoothctl
-#    is unavailable.
-PAIRED=""
-if command -v bluetoothctl >/dev/null 2>&1; then
-    PAIRED=$(bluetoothctl devices Paired 2>/dev/null || true)
-fi
+# 4) Bluetooth hardware: CastPanel now uses the onboard Bluetooth radio
+#    for headphone audio output. Keep bluetooth.service enabled and do NOT
+#    add dtoverlay=disable-bt; the phone's Bluetooth Audio section controls
+#    it at runtime (bluealsa is stopped while Bluetooth audio is off).
 CFG=""
 for c in /boot/firmware/config.txt /boot/config.txt; do
     [ -f "$c" ] && CFG="$c" && break
 done
-if [ -z "$PAIRED" ] && [ -n "$CFG" ] && ! grep -q '^dtoverlay=disable-bt' "$CFG"; then
-    echo "dtoverlay=disable-bt" >> "$CFG"
-    echo "added dtoverlay=disable-bt to $CFG"
+if [ -n "$CFG" ] && grep -q '^dtoverlay=disable-bt' "$CFG"; then
+    sed -i 's/^dtoverlay=disable-bt/#dtoverlay=disable-bt disabled for CastPanel Bluetooth audio/' "$CFG"
+    echo "removed dtoverlay=disable-bt from $CFG"
 fi
-if [ -z "$PAIRED" ]; then
-    systemctl disable --now bluetooth.service 2>/dev/null || true
-    echo "disabled bluetooth.service (none paired)"
+if systemctl is-enabled bluetooth.service >/dev/null 2>&1; then
+    echo "bluetooth.service kept enabled (CastPanel Bluetooth audio)"
 else
-    echo "SKIP bluetooth changes (paired devices present)"
+    systemctl enable bluetooth.service 2>/dev/null || true
+    echo "enabled bluetooth.service (CastPanel Bluetooth audio)"
 fi
 
 echo "boot-tuning applied. Reboot to measure: systemd-analyze time / blame."
-echo "Undo: systemctl unmask NetworkManager-wait-online cloud-init-local cloud-init-main cloud-init-network cloud-final rpi-resize-swap-file; systemctl enable bluetooth.service; remove dtoverlay=disable-bt line."
+echo "Undo: systemctl unmask NetworkManager-wait-online cloud-init-local cloud-init-main cloud-init-network cloud-final rpi-resize-swap-file."

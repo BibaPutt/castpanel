@@ -277,7 +277,10 @@ class AudioCaptureService : Service() {
         Log.i(TAG, "AudioRecord minBuf=$minBuf rate=$rate")
         return AudioRecord.Builder()
             .setAudioFormat(format)
-            .setBufferSizeInBytes(maxOf(minBuf * 4, 65536))
+            // Keep the ring small (~85 ms at 48 kHz stereo): the capture
+            // thread reads every 4096 B (~21 ms), so 64 KB only added ~341 ms
+            // of stall backlog and memory without improving throughput.
+            .setBufferSizeInBytes(maxOf(minBuf * 4, 32768))
             .setAudioPlaybackCaptureConfig(captureConfig)
             .build()
     }
@@ -451,6 +454,11 @@ class AudioCaptureService : Service() {
 
     private fun encodeLoop() {
         val info = MediaCodec.BufferInfo()
+        // Sample-count PTS from the encoder advances at exact audio cadence;
+        // anchor it once to the shared elapsedRealtime epoch at the first
+        // sent frame. Removes wall-clock scheduling jitter from RTP stamps
+        // while preserving the common phone clock used by the video track.
+        var rtpEpochUs = -1L
         while (running.get() && !Thread.currentThread().isInterrupted) {
             val enc = codec ?: continue
             val outIdx = try {
@@ -470,10 +478,13 @@ class AudioCaptureService : Service() {
                         val packetCountBefore = AudioCaptureState.packetsSent.value
                         // WH021 common capture clock (§6.2.14): same
                         // elapsedRealtime epoch as the video track's RTP
-                        // stamps — codec pts origins differ per codec and
-                        // broke A/V offset at the Pi TS muxer. Encode
-                        // delay is ~one frame on both tracks.
-                        packetizer.packetize(frame, SystemClock.elapsedRealtime() * 1000L, activeSampleRate) { bytes ->
+                        // stamps. Anchor the sample-count PTS to that epoch
+                        // once; each later timestamp follows audio cadence.
+                        val ptsUs = info.presentationTimeUs
+                        if (rtpEpochUs < 0L) {
+                            rtpEpochUs = SystemClock.elapsedRealtime() * 1000L - ptsUs
+                        }
+                        packetizer.packetize(frame, rtpEpochUs + ptsUs, activeSampleRate) { bytes ->
                             rtspClient?.sendRtp(bytes)
                         }
                         AudioCaptureState.packetsSent.value = packetCountBefore + 1
