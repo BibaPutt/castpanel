@@ -56,7 +56,6 @@ Being clear about the boundaries matters more than a long feature list.
 | A player for links, YouTube, public HLS/IPTV streams, local files and public web pages | A DRM workaround. It cannot play Netflix, Prime Video, Disney+ Hotstar, etc., and does not capture DRM-protected apps. |
 | A small, readable Python receiver (stdlib only) + an Android app | A media server like Plex/Jellyfin. Local movies are just a folder of files on the Pi. |
 | A private, actively used project shared as source | A polished consumer product. There is no Play Store release or stable release channel; builds are debug builds. |
-| Original code written for this project | A copy or fork of BitChord or `mediartsp`. Those were never modified, and no code or fonts were taken from them. |
 
 ## Features
 
