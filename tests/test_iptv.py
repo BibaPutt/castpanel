@@ -2,9 +2,11 @@
 """Unit tests for pi/iptv.py (catalogue, M3U, HLS ranking, filters)."""
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "pi"))
 import iptv  # noqa: E402
@@ -102,6 +104,41 @@ class WebResolveTests(unittest.TestCase):
         res = iptv.web_resolve("ftp://x")
         self.assertFalse(res["ok"])
         self.assertEqual(res["error"], "bad_url")
+
+    def _yt_resolve(self, formats):
+        info = {"title": "T", "formats": formats}
+        fake = subprocess.CompletedProcess([], 0, stdout=json.dumps(info), stderr="")
+        with mock.patch.object(iptv.shutil, "which", return_value="/usr/bin/yt-dlp"), \
+                mock.patch.object(iptv.subprocess, "run", return_value=fake):
+            return iptv.web_resolve("https://www.youtube.com/watch?v=x")
+
+    def test_ytdlp_picks_h264_1080_video_only_over_lowres_muxed(self):
+        res = self._yt_resolve([
+            {"url": "http://x/mux360.mp4", "vcodec": "avc1", "acodec": "mp4a",
+             "height": 360, "fps": 30, "protocol": "https"},
+            {"url": "http://x/v1080.mp4", "vcodec": "avc1", "acodec": "none",
+             "height": 1080, "fps": 30, "protocol": "https"},
+            {"url": "http://x/a.m4a", "vcodec": "none", "acodec": "mp4a",
+             "abr": 128, "protocol": "https"},
+        ])
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["url"], "http://x/v1080.mp4")
+        self.assertEqual(res["audio_url"], "http://x/a.m4a")
+        self.assertEqual(res["rung"], "1080p")
+        self.assertEqual(res["vcodec"], "h264")
+
+    def test_ytdlp_never_picks_vp9_when_h264_muxed_exists(self):
+        res = self._yt_resolve([
+            {"url": "http://x/mux360.mp4", "vcodec": "avc1", "acodec": "mp4a",
+             "height": 360, "fps": 30, "protocol": "https"},
+            {"url": "http://x/vp9-1080.webm", "vcodec": "vp9", "acodec": "none",
+             "height": 1080, "fps": 30, "ext": "webm", "protocol": "https"},
+            {"url": "http://x/a.m4a", "vcodec": "none", "acodec": "mp4a",
+             "abr": 128, "protocol": "https"},
+        ])
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["url"], "http://x/mux360.mp4")
+        self.assertIsNone(res["audio_url"])
 
 
 class CatalogueTests(unittest.TestCase):

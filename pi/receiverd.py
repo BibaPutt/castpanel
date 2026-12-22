@@ -3350,10 +3350,11 @@ def start_link_player(url, audio_url, title, vcodec="", skip_segments=None,
         if 0 <= s < e:
             segs.append((s, e))
     segs.sort()
-    # Zero-copy v4l2m2m on vo=gpu is the realtime 1080p path on this Pi
-    # (field matrix 2026-12-15: gpu+copy 0.40x, gpu+nocopy 1.000x) —
-    # overrides the -copy spelling in PLAN 8.4 (WH021 Task 5.5).
-    h264 = (vcodec or "").lower() in ("h264", "avc")
+    # Unknown codec (direct mp4/web page) still gets the H.264 decoder:
+    # mpv falls back to software for VP9/AV1 instead of software-decoding
+    # a 1080p H.264 file. Zero-copy overlay never presents on this vc4/KMS
+    # (2026-12-15), so the visible path stays v4l2m2m-copy.
+    h264 = (vcodec or "").lower() in ("", "h264", "avc", "avc1")
     with CAST_LOCK:
         STATE.session_gen += 1
         gen = STATE.session_gen
@@ -3581,6 +3582,7 @@ def _link_watcher(gen):
     m_pos = None
     m_ahead = None
     m_drops = None
+    m_vodrops = None
     m_t = 0.0
     ahead_good = 0
     rebuf_good = 0
@@ -3676,16 +3678,23 @@ def _link_watcher(gen):
             m_t = now
             ahead = _mpv_get("demuxer-cache-duration")
             ahead_f = float(ahead) if isinstance(ahead, (int, float)) else None
-            # Decode health only: frame-drop-count (vo presentation
-            # drops) runs ~4/s at 480p on this throttled PSU with ZERO
-            # decoder drops (WH024 S4 soak) and would block every
-            # climb; PSU state is gated separately via the thr check.
+            # Decoder drops gate the climb; VO presentation drops are
+            # the 1080p reality check. A throttled Pi3 at 1080p drops
+            # frames in the renderer long before the decoder struggles,
+            # so step down on sustained VO drops too instead of trusting
+            # the permanent under-voltage flag.
             drops = _mpv_get("decoder-frame-drop-count")
             if not isinstance(drops, (int, float)):
                 drops = None
             drop_rate = None
             if drops is not None and m_drops is not None and dt > 0:
                 drop_rate = max(0.0, (float(drops) - m_drops) / dt)
+            vo_drops = _mpv_get("frame-drop-count")
+            if not isinstance(vo_drops, (int, float)):
+                vo_drops = None
+            vo_drop_rate = None
+            if vo_drops is not None and m_vodrops is not None and dt > 0:
+                vo_drop_rate = max(0.0, (float(vo_drops) - m_vodrops) / dt)
             fetch_bps = None
             if (m_pos is not None and m_ahead is not None
                     and ahead_f is not None and pos is not None and dt > 0
@@ -3705,29 +3714,26 @@ def _link_watcher(gen):
             m_pos = float(pos) if pos is not None else m_pos
             m_ahead = ahead_f if ahead_f is not None else m_ahead
             m_drops = drops
+            m_vodrops = vo_drops
             if dt > 0:
                 rung = STATE.watch_rung
                 ridx = WATCH_RUNGS.index(rung)
                 switch_ok = (now - STATE.watch_last_switch) >= 60
                 rebuf_good = (rebuf_good + 1
                               if _mpv_get("paused-for-cache") is True else 0)
-                thr = _watch_throttled_value()
-                if switch_ok and ridx > 0 and (rebuf_good >= 2 or (
-                        drop_rate is not None and drop_rate > 2.0)):
+                if switch_ok and ridx > 0 and (
+                        rebuf_good >= 2
+                        or (drop_rate is not None and drop_rate > 2.0)
+                        or (vo_drop_rate is not None and vo_drop_rate > 4.0)):
                     _watch_request_reresolve(
                         WATCH_RUNGS[ridx - 1], "stepdown",
                         float(pos or STATE.watch_position or 0))
                     rebuf_good = 0
                     ahead_good = 0
-                elif switch_ok and ridx > 0 and thr not in (0, None):
-                    _watch_request_reresolve(
-                        WATCH_RUNGS[ridx - 1], "throttle",
-                        float(pos or STATE.watch_position or 0))
-                    ahead_good = 0
                 nxt_bps = WATCH_RUNG_BPS[WATCH_RUNGS[min(ridx + 1, len(WATCH_RUNGS) - 1)]]
                 clean = (ahead_f is not None and ahead_f >= 45
                          and (drop_rate is None or drop_rate < 0.5)
-                         and thr == 0
+                         and (vo_drop_rate is None or vo_drop_rate < 2.0)
                          and (fill_bps is None
                               or fill_bps >= 1.5 * nxt_bps))
                 ahead_good = ahead_good + 1 if clean else 0

@@ -13,3 +13,4 @@ __pycache__/
 .DS_Store
 .local/
 session-*.md
+phone-to-pi-casting-*/

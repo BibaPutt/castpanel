@@ -85,3 +85,23 @@ Owner rule: Pi was streaming for viewers; no pushes/restarts/tests on Pi until i
 - Still open for a Pi-idle test window: eliminate V3D work in the render path
   (`--vo=drm` software scaling, `--gpu-dumb-mode=yes`, or 720p KMS mode) and check
   whether resets/freezes disappear; physical under-voltage is a PSU issue.
+
+## 2026-12-22 1080p30 optimization (local, then pushed)
+- Android picker: H.264/mp4 candidates now beat every VP9/AV1 webm even at a
+  lower height (Pi 3B+ only hardware-decodes H.264); auto link start raised
+  from 720p to the 1080p30 ceiling. Unit tests added for avc-vs-vp9 and
+  1080p30-vs-1080p60. APK rebuilt.
+- Pi web resolver (yt-dlp path): chose low-res muxed over 1080p video-only;
+  now compares score (H.264, <=30fps, height) and audio-adds only when the
+  video-only stream wins. Unit tests added.
+- receiverd: unknown/direct codec now gets `hwdec=v4l2m2m-copy` (mpv falls
+  back for VP9/AV1) instead of software-decoding direct 1080p H.264.
+- receiverd ABR: 1080p no longer steps down just because `get_throttled` is
+  permanently non-zero; steps down on sustained VO frame drops (>4/s) or
+  decoder drops/rebuffer. Climb no longer requires a clean PSU flag.
+- mpv unit: `--profile=fast` (cheap bilinear scaling/dither off),
+  `--audio-buffer=0.5`, demuxer limits, `--script=/opt/castpanel/castpanel-stats.lua`
+  (actually loads the OSD/watch overlay script), Nice=-5, CPUWeight=800.
+- Still unverified on hardware: 30fps on the 50 Hz KMS mode (60 Hz mode switch
+  needs a Pi test window; `--drm-mode` is startup-only for vo=gpu/drm) and
+  zero-copy overlay presentation remains broken on vc4/KMS.

@@ -1180,10 +1180,10 @@ class CastPanelState(context: Context) {
         _linkState.value = LinkUiState.Resolving
         val result = withContext(Dispatchers.IO) {
             // Auto starts at the Pi's 1080p30 ceiling; the Pi's watch
-            // controller can step down only if a measured playback limit
-            // requires it, then resume at the saved position.
+            // controller steps down only if measured playback drops or
+            // rebuffering require it, then resumes at the saved position.
             withTimeoutOrNull(LINK_RESOLVE_TIMEOUT_MS) {
-                AdFreeResolver.resolve(text, 720)
+                AdFreeResolver.resolve(text, LinkStreamPicker.MAX_HEIGHT)
             }
         } ?: ResolveResult.Failed("timed out after 20 s")
         when (result) {

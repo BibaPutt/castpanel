@@ -646,12 +646,18 @@ def web_resolve(url, timeout=45):
         else:
             if best_video is None or score > best_video[0]:
                 best_video = (score, f)
-    pick = best_muxed[1] if best_muxed else (best_video[1] if best_video else None)
+    if best_muxed and best_video:
+        pick = (best_video[1] if best_video[0] > best_muxed[0]
+                else best_muxed[1])
+    elif best_muxed:
+        pick = best_muxed[1]
+    else:
+        pick = best_video[1] if best_video else None
     audio_url = None
     if pick is None:
         return {"ok": False, "error":
                 "incompatible: no playable video format (H.264 up to 1080p)"}
-    if not best_muxed and best_audio:
+    if best_video is not None and pick is best_video[1] and best_audio:
         audio_url = best_audio[1].get("url")
     vc = str(pick.get("vcodec") or "")
     h = int(pick.get("height") or 0)

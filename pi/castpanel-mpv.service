@@ -8,13 +8,18 @@ Group=cast
 SupplementaryGroups=video audio render
 RuntimeDirectory=castpanel
 RuntimeMode=0755
+# Playback must win over receiverd/ambient work when the SoC throttles.
+Nice=-5
+CPUWeight=800
 # No file on the command line: receiverd loads every screen/stream over
-# IPC (/run/castpanel/mpv.sock). --hwdec=v4l2m2m zero-copy on vo=gpu is
-# the field-proven realtime 1080p path (gpu+copy ran 0.40x, nocopy
-# 1.000x, 2026-12-15) — PLAN 8.4 spells -copy; WH021 Task 5.5 + that
-# evidence override it. Restart=always is the T06 crash recovery:
-# a dead mpv is restarted by systemd and receiverd re-applies idle.
-ExecStart=/usr/bin/mpv --no-config --terminal=no --idle=yes --force-window=yes --vo=gpu --drm-device=/dev/dri/card0 --hwdec=v4l2m2m-copy --ao=alsa --audio-device=alsa/plughw:CARD=vc4hdmi,DEV=0 --cache=no --image-display-duration=inf --osd-level=1 --osd-font-size=30 --osd-duration=5000 --video-sync=audio --input-ipc-server=/run/castpanel/mpv.sock
+# IPC (/run/castpanel/mpv.sock). vo=gpu + v4l2m2m-copy is the visible
+# presentation path on this Pi (zero-copy overlay never presents on
+# vc4/KMS, 2026-12-15); profile=fast keeps V3D scaling cheap enough for
+# 1080p30 under CPU throttling. --script loads the CastPanel OSD (watch
+# buffer bar/notices); it is idle-disabled until receiverd enables it.
+# Restart=always is the T06 crash recovery: a dead mpv is restarted by
+# systemd and receiverd re-applies idle.
+ExecStart=/usr/bin/mpv --no-config --terminal=no --idle=yes --force-window=yes --vo=gpu --drm-device=/dev/dri/card0 --hwdec=v4l2m2m-copy --profile=fast --ao=alsa --audio-device=alsa/plughw:CARD=vc4hdmi,DEV=0 --audio-buffer=0.5 --cache=no --demuxer-max-bytes=64MiB --demuxer-max-back-bytes=8MiB --image-display-duration=inf --osd-level=1 --osd-font-size=30 --osd-duration=5000 --video-sync=audio --script=/opt/castpanel/castpanel-stats.lua --input-ipc-server=/run/castpanel/mpv.sock
 Restart=always
 RestartSec=1
 

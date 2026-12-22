@@ -177,6 +177,55 @@ class LinkStreamPickerTest {
     }
 
     @Test
+    fun `h264 720p beats vp9 1080p because the Pi hardware-decodes h264 only`() {
+        val audio = cand(url = "http://x/a", isAudio = true, format = "m4a", height = 0, bitrateKbps = 128)
+        val picked = LinkStreamPicker.pick(
+            "T", emptyList(),
+            listOf(
+                cand(url = "http://x/vp9-1080", height = 1080, format = "webm", bitrateKbps = 5000),
+                cand(url = "http://x/avc-720", height = 720, format = "mp4", bitrateKbps = 2500),
+            ),
+            listOf(audio),
+            hlsUrl = null, dashMpdUrl = null, isLive = false,
+        )
+        val link = (picked as ResolveResult.Success).link
+        assertEquals("http://x/avc-720", link.videoUrl)
+        assertEquals("h264", link.vcodec)
+        assertEquals(720, link.rungHeight)
+    }
+
+    @Test
+    fun `muxed h264 is never replaced by video-only vp9`() {
+        val audio = cand(url = "http://x/a", isAudio = true, format = "m4a", height = 0, bitrateKbps = 128)
+        val picked = LinkStreamPicker.pick(
+            "T",
+            listOf(cand(url = "http://x/muxed360", muxed = true, height = 360, format = "mp4", bitrateKbps = 700)),
+            listOf(cand(url = "http://x/vp9-1080", height = 1080, format = "webm", bitrateKbps = 5000)),
+            listOf(audio),
+            hlsUrl = null, dashMpdUrl = null, isLive = false,
+        )
+        val link = (picked as ResolveResult.Success).link
+        assertEquals("http://x/muxed360", link.videoUrl)
+        assertNull(link.audioUrl)
+        assertTrue(link.muxed)
+    }
+
+    @Test
+    fun `1080p30 beats 1080p60 at the same height`() {
+        val audio = cand(url = "http://x/a", isAudio = true, format = "m4a", height = 0, bitrateKbps = 128)
+        val picked = LinkStreamPicker.pick(
+            "T", emptyList(),
+            listOf(
+                cand(url = "http://x/1080p60", height = 1080, fps = 60, bitrateKbps = 12000),
+                cand(url = "http://x/1080p30", height = 1080, fps = 30, bitrateKbps = 5000),
+            ),
+            listOf(audio),
+            hlsUrl = null, dashMpdUrl = null, isLive = false,
+        )
+        assertEquals("http://x/1080p30", (picked as ResolveResult.Success).link.videoUrl)
+    }
+
+    @Test
     fun `contentLengthFromUrl reads the clen param`() {
         assertEquals(1243777L, contentLengthFromUrl("https://x/videoplayback?itag=137&clen=1243777&dur=481"))
         assertEquals(80911999L, contentLengthFromUrl("https://x/videoplayback?clen=80911999&itag=137"))

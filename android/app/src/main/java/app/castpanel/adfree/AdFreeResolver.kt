@@ -80,7 +80,7 @@ object AdFreeResolver {
         return url
     }
 
-    fun resolve(rawText: String, maxHeight: Int = 720): ResolveResult {
+    fun resolve(rawText: String, maxHeight: Int = LinkStreamPicker.MAX_HEIGHT): ResolveResult {
         val raw = extractUrl(rawText)
             ?: return ResolveResult.Failed("no link found in the text")
         val url = resolveGoogleRedirect(raw)

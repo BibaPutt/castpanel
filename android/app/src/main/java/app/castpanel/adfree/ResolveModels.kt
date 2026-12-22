@@ -138,7 +138,7 @@ object LinkStreamPicker {
         dashMpdUrl: String?,
         isLive: Boolean,
         durationSec: Long = 0,
-        maxHeight: Int = 720,
+        maxHeight: Int = MAX_HEIGHT,
     ): ResolveResult {
         // Live streams: prefer HLS (mpv plays it directly), then DASH, then
         // progressive. No stub/segment guards apply (content length unknown).
@@ -173,17 +173,22 @@ object LinkStreamPicker {
         }
 
         val allMuxed = smoothPool(muxed.filter { playable(it) && capped(it) && sane(it) })
-        val bestMuxed = allMuxed.sortedWith(
+        val allVideo = smoothPool(videoOnly.filter { playable(it) && capped(it) && sane(it) })
+        // Pi 3B+ only hardware-decodes H.264: mp4/avc1 beats every webm
+        // (VP9/AV1) rung even when the webm claims a higher resolution.
+        // If any mp4 exists, drop non-mp4 candidates from both pools.
+        val hasMp4 = allMuxed.any { it.format == "mp4" } ||
+            allVideo.any { it.format == "mp4" }
+        val muxedPool = if (hasMp4) allMuxed.filter { it.format == "mp4" } else allMuxed
+        val videoPool = if (hasMp4) allVideo.filter { it.format == "mp4" } else allVideo
+        val bestMuxed = muxedPool.sortedWith(
             compareByDescending<StreamCandidate> { it.height }
-                .thenByDescending { it.format == "mp4" }
                 .thenByDescending { it.bitrateKbps },
         ).firstOrNull()
-        val bestVideo = smoothPool(videoOnly.filter { playable(it) && capped(it) && sane(it) })
-            .sortedWith(
-                compareByDescending<StreamCandidate> { it.height }
-                    .thenByDescending { it.format == "mp4" }
-                    .thenByDescending { it.bitrateKbps },
-            ).firstOrNull()
+        val bestVideo = videoPool.sortedWith(
+            compareByDescending<StreamCandidate> { it.height }
+                .thenByDescending { it.bitrateKbps },
+        ).firstOrNull()
         // Prefer the highest real resolution across both muxed and adaptive
         // formats. The old muxed-first branch chose 144p even when separate
         // 720p video plus AAC audio were available.
