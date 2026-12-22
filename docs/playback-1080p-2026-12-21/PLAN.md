@@ -105,3 +105,25 @@ Owner rule: Pi was streaming for viewers; no pushes/restarts/tests on Pi until i
 - Still unverified on hardware: 30fps on the 50 Hz KMS mode (60 Hz mode switch
   needs a Pi test window; `--drm-mode` is startup-only for vo=gpu/drm) and
   zero-copy overlay presentation remains broken on vc4/KMS.
+
+## 2026-12-22 late — no-buffer start + zero-copy/60 Hz (LOCAL ONLY, not pushed)
+- Watch mode "no buffering": removed the opening cache-pause hold entirely.
+  `cache-pause-initial=no` always; first-frame stall resumes at 1 s
+  (`watchRebufferWait` default 1, was 10/30); sliding readahead window
+  `watchCacheSecs` default 30 (was 60), 64 MiB cap kept. Lua overlay no
+  longer has a full-screen buffering card; only the corner stall chip remains.
+- Zero-copy path (research: mpv issues #5405/#8545, #13055): the old
+  "never presents" test lacked full-KMS flags. Service now uses
+  `--gpu-context=drm --gpu-hwdec-interop=drmprime-overlay
+  --drm-draw-plane=overlay --drm-drmprime-video-plane=primary --hwdec=v4l2m2m
+  --gpu-dumb-mode=yes` (H.264 V4L2 m2m -> DRM_PRIME -> HVS primary plane, no
+  V3D copy/scale). receiverd sets `hwdec=v4l2m2m` on link, live, and media
+  lanes (ambient photo stays `no`).
+- Display mode: `--drm-mode=1920x1080@60` so 30 fps is exact 2:1 cadence
+  (50 Hz was 1.67). Risk: if the TV EDID lacks 1080p60 (or only has 59.94),
+  mpv fails to start; rollback removes `--drm-mode` to use preferred mode.
+  Live 25 fps will have 3:2 cadence at 60 Hz (accepted tradeoff).
+- Not tested on Pi (owner freeze until "push"); power under-voltage is still
+  hardware. Verify after push: mpv starts (no restart loop), picture via
+  overlay, `frame-drop-count` flat at 1080p30, no full-screen Buffering card,
+  `display-fps: 60`.

@@ -12,14 +12,18 @@ RuntimeMode=0755
 Nice=-5
 CPUWeight=800
 # No file on the command line: receiverd loads every screen/stream over
-# IPC (/run/castpanel/mpv.sock). vo=gpu + v4l2m2m-copy is the visible
-# presentation path on this Pi (zero-copy overlay never presents on
-# vc4/KMS, 2026-12-15); profile=fast keeps V3D scaling cheap enough for
-# 1080p30 under CPU throttling. --script loads the CastPanel OSD (watch
-# buffer bar/notices); it is idle-disabled until receiverd enables it.
+# IPC (/run/castpanel/mpv.sock). H.264 decode is V4L2 m2m zero-copy ->
+# DRM_PRIME -> HVS primary plane; gpu-context=drm + drmprime-overlay
+# interop with swapped planes (draw/OSD on overlay, video on primary) is
+# the full-KMS path from mpv issues #5405/#8545. No GPU copy/scale for
+# 1080p, so V3D load stays low under CPU throttling. Profile fast keeps
+# software-decoded fallbacks cheap; gpu-dumb-mode skips FBO passes.
+# drm-mode=1920x1080@60 gives 30 fps an exact 2:1 cadence (the previous
+# 50 Hz mode caused systematic judder). --script loads the CastPanel OSD
+# (watch notices); it is idle-disabled until receiverd enables it.
 # Restart=always is the T06 crash recovery: a dead mpv is restarted by
 # systemd and receiverd re-applies idle.
-ExecStart=/usr/bin/mpv --no-config --terminal=no --idle=yes --force-window=yes --vo=gpu --drm-device=/dev/dri/card0 --hwdec=v4l2m2m-copy --profile=fast --ao=alsa --audio-device=alsa/plughw:CARD=vc4hdmi,DEV=0 --audio-buffer=0.5 --cache=no --demuxer-max-bytes=64MiB --demuxer-max-back-bytes=8MiB --image-display-duration=inf --osd-level=1 --osd-font-size=30 --osd-duration=5000 --video-sync=audio --script=/opt/castpanel/castpanel-stats.lua --input-ipc-server=/run/castpanel/mpv.sock
+ExecStart=/usr/bin/mpv --no-config --terminal=no --idle=yes --force-window=yes --vo=gpu --gpu-context=drm --drm-device=/dev/dri/card0 --drm-mode=1920x1080@60 --gpu-hwdec-interop=drmprime-overlay --drm-draw-plane=overlay --drm-drmprime-video-plane=primary --hwdec=v4l2m2m --profile=fast --gpu-dumb-mode=yes --ao=alsa --audio-device=alsa/plughw:CARD=vc4hdmi,DEV=0 --audio-buffer=0.5 --cache=no --demuxer-max-bytes=64MiB --demuxer-max-back-bytes=8MiB --image-display-duration=inf --osd-level=1 --osd-font-size=30 --osd-duration=5000 --video-sync=audio --script=/opt/castpanel/castpanel-stats.lua --input-ipc-server=/run/castpanel/mpv.sock
 Restart=always
 RestartSec=1
 

@@ -128,30 +128,48 @@ class CecWhitelistTests(unittest.TestCase):
 
 
 class CecVolumeRegressionTests(unittest.TestCase):
-    def test_volume_up_cec_press_only(self):
+    def test_volume_up_queues_without_blocking_http(self):
+        with mock.patch.object(receiverd, "_cec_available", return_value=True), \
+                mock.patch.object(receiverd, "_cec_volume_enqueue") as enq:
+            res = receiverd._cec_action("volume_up")
+        self.assertEqual(res, {"ok": True, "method": "cec", "cec": True,
+                               "queued": True})
+        enq.assert_called_once_with(1)
+
+    def test_volume_down_queues_without_blocking_http(self):
+        with mock.patch.object(receiverd, "_cec_available", return_value=True), \
+                mock.patch.object(receiverd, "_cec_volume_enqueue") as enq:
+            res = receiverd._cec_action("volume_down")
+        self.assertEqual(res, {"ok": True, "method": "cec", "cec": True,
+                               "queued": True})
+        enq.assert_called_once_with(-1)
+
+    def test_volume_step_cec_press_only(self):
         seen = {}
 
         def fake_run(args, timeout=5):
             seen["args"] = list(args)
             return 0, "Tx, Acknowledged"
 
-        with mock.patch.object(receiverd, "_cec_run", side_effect=fake_run), \
+        with mock.patch.object(receiverd, "_cec_available", return_value=True), \
+                mock.patch.object(receiverd, "_cec_run", side_effect=fake_run), \
                 mock.patch.object(receiverd, "_mpv_cmd") as mpv:
-            res = receiverd._cec_action("volume_up")
-        self.assertEqual(res, {"ok": True, "method": "cec", "cec": True})
+            method = receiverd._cec_volume_step(1)
+        self.assertEqual(method, "cec")
         self.assertIn("ui-cmd=volume-up", seen["args"])
         self.assertNotIn("--user-control-released", seen["args"])
         mpv.assert_not_called()
 
-    def test_volume_down_fallback(self):
-        with mock.patch.object(receiverd, "_cec_run",
-                               return_value=(0, "Not Acknowledged")), \
+    def test_volume_step_fallback(self):
+        with mock.patch.object(receiverd, "_cec_available", return_value=True), \
+                mock.patch.object(receiverd, "_cec_run",
+                                  return_value=(0, "Not Acknowledged")), \
                 mock.patch.object(receiverd, "_mpv_cmd") as mpv:
-            res = receiverd._cec_action("volume_down")
-        self.assertTrue(res["ok"])
-        self.assertFalse(res["cec"])
-        self.assertEqual(res["method"], "mpv")
+            method = receiverd._cec_volume_step(-1)
+        self.assertEqual(method, "mpv")
         mpv.assert_called_once_with("add", "volume", -5)
+
+
 
     def test_mute_fallback(self):
         with mock.patch.object(receiverd, "_cec_run",

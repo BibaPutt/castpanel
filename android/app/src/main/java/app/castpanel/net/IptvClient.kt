@@ -36,6 +36,12 @@ data class IptvSource(
     val channels: Int,
 )
 
+data class IptvSourceOption(
+    val index: Int,
+    val label: String,
+    val quality: String = "",
+)
+
 data class IptvNow(
     val active: Boolean,
     val kind: String,
@@ -49,7 +55,25 @@ data class IptvNow(
     val source: String = "",
     val sourceIndex: Int = 0,
     val sourceCount: Int = 0,
+    val auto: Boolean = true,
+    val sources: List<IptvSourceOption> = emptyList(),
 )
+
+fun parseIptvSources(arr: JSONArray?): List<IptvSourceOption> {
+    if (arr == null) return emptyList()
+    val out = mutableListOf<IptvSourceOption>()
+    for (i in 0 until arr.length()) {
+        val o = arr.optJSONObject(i) ?: continue
+        val label = o.optString("label").ifBlank { o.optString("quality") }
+            .ifBlank { "Stream ${o.optInt("index", i) + 1}" }
+        out += IptvSourceOption(
+            index = o.optInt("index", i),
+            label = label,
+            quality = o.optString("quality"),
+        )
+    }
+    return out
+}
 
 data class IptvMeta(
     val channelCount: Int,
@@ -208,6 +232,18 @@ class IptvClient(
     fun prevSource(host: String, port: Int): SimpleResult? =
         post(host, port, "/iptv", JSONObject().put("action", "source_prev"))?.toSimple()
 
+    fun selectSource(host: String, port: Int, index: Int): SimpleResult? =
+        post(host, port, "/iptv",
+            JSONObject().put("action", "source_select").put("index", index))?.toSimple()
+
+    fun setAuto(host: String, port: Int, enabled: Boolean): SimpleResult? =
+        post(host, port, "/iptv",
+            JSONObject().put("action", "set_auto").put("enabled", enabled))?.toSimple()
+
+    fun setPlayerVolume(host: String, port: Int, value: Int): SimpleResult? =
+        post(host, port, "/remote",
+            JSONObject().put("action", "volume").put("value", value.coerceIn(0, 100)))?.toSimple()
+
     fun refreshCatalogue(host: String, port: Int): SimpleResult? =
         post(host, port, "/iptv", JSONObject().put("action", "refresh"))?.toSimple()
 
@@ -333,6 +369,8 @@ class IptvClient(
         source = o.optString("source"),
         sourceIndex = o.optInt("sourceIndex"),
         sourceCount = o.optInt("sourceCount"),
+        auto = o.optBoolean("auto", true),
+        sources = parseIptvSources(o.optJSONArray("sources")),
     )
 
     private fun parseChannel(o: JSONObject): IptvChannel {

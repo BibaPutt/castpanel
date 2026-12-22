@@ -41,6 +41,8 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -72,6 +74,7 @@ import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.roundToInt
 
 /**
  * Live TV tab (Phase 3): channel browser backed by the Pi's iptv-org
@@ -193,9 +196,13 @@ private fun NowCard(
     onZoomReset: (() -> Unit)? = null,
     onSourcePrev: (() -> Unit)? = null,
     onSourceNext: (() -> Unit)? = null,
+    onAuto: ((Boolean) -> Unit)? = null,
+    onSourceSelect: ((Int) -> Unit)? = null,
+    onPlayerVolume: ((Int) -> Unit)? = null,
 ) {
     if (!now.active && now.message.isBlank()) return
     val haptic = LocalHapticFeedback.current
+    var playerVolume by remember { mutableStateOf(100f) }
     GlassCard(modifier = Modifier.fillMaxWidth()) {
         if (now.active) {
             Text(
@@ -239,6 +246,59 @@ private fun NowCard(
                     TextButton(onClick = { haptic.performHapticFeedback(HapticFeedbackType.LongPress); onZoomReset?.invoke() }) { Text("Reset") }
                 }
             }
+            if (!mediaMode && onAuto != null) {
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Auto switch",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Text(
+                            text = if (now.auto) "Moves to another stream if this one stops"
+                            else "Manual source stays fixed",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = now.auto,
+                        onCheckedChange = {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            onAuto(it)
+                        },
+                    )
+                }
+            }
+            if (!mediaMode && now.sources.isNotEmpty() && onSourceSelect != null) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "Stream quality",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(4.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    now.sources.forEach { opt ->
+                        FilterChip(
+                            label = opt.label,
+                            selected = opt.index == now.sourceIndex,
+                        ) {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            onSourceSelect(opt.index)
+                        }
+                    }
+                }
+            }
             if (!mediaMode && (now.sourceCount > 0 || now.source.isNotBlank())) {
                 Spacer(Modifier.height(6.dp))
                 Row(
@@ -254,6 +314,7 @@ private fun NowCard(
                         text = label,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
                     )
                     if (now.sourceCount > 1) {
                         TextButton(onClick = { haptic.performHapticFeedback(HapticFeedbackType.LongPress); onSourcePrev?.invoke() },
@@ -262,6 +323,23 @@ private fun NowCard(
                                    enabled = now.sourceIndex < now.sourceCount - 1) { Text("Next") }
                     }
                 }
+            }
+            if (onPlayerVolume != null) {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = "Player volume ${playerVolume.roundToInt()}%",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Slider(
+                    value = playerVolume,
+                    onValueChange = {
+                        playerVolume = it
+                        onPlayerVolume(it.roundToInt())
+                    },
+                    valueRange = 0f..100f,
+                    modifier = Modifier.fillMaxWidth(),
+                )
             }
             Spacer(Modifier.height(8.dp))
             Row(
@@ -352,6 +430,9 @@ private fun ChannelsSection(state: CastPanelState, meta: app.castpanel.net.IptvM
                     onZoomReset = { state.resetScale("channel") },
                     onSourcePrev = { state.prevSource() },
                     onSourceNext = { state.nextSource() },
+                    onAuto = { state.setIptvAuto(it) },
+                    onSourceSelect = { state.selectIptvSource(it) },
+                    onPlayerVolume = { state.setPlayerVolume(it) },
                 )
             }
         }
@@ -584,6 +665,7 @@ private fun MoviesSection(state: CastPanelState) {
                     onVolume = { act -> state.tvVolume(act) },
                     cecNotice = cecNotice,
                     mediaMode = true,
+                    onPlayerVolume = { state.setPlayerVolume(it) },
                 )
             }
         }

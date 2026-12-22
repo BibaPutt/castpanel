@@ -304,6 +304,7 @@ class ReceiverState:
         self.live_attempts = 0
         self.live_source_name = ""
         self.live_source_count = 0
+        self.live_auto = True  # False after a manual source/quality pick
         self.media_path = ""
         self.media_title = ""
         # WH024 watch mode: ABR-lite ladder + resume bookkeeping.
@@ -3235,7 +3236,7 @@ def _link_time_pos():
 # WH024 watch mode (VOD/YouTube): mpv-native sliding-window cache +
 # ABR-lite. The Pi never downloads the whole file and never spawns a
 # second player: one mpv, cache props per load, phone re-picks the
-# rung. Knobs live in settings.json (watchCacheSecs, watchInitialWait,
+# rung. Knobs live in settings.json (watchCacheSecs,
 # watchRebufferWait, watchMaxBytesMiB, abrEnabled) with safe defaults.
 WATCH_RUNGS = ["720p", "1080p"]
 WATCH_RUNG_BPS = {"480p": 1200000, "720p": 3000000, "1080p": 6000000}
@@ -3352,8 +3353,10 @@ def start_link_player(url, audio_url, title, vcodec="", skip_segments=None,
     segs.sort()
     # Unknown codec (direct mp4/web page) still gets the H.264 decoder:
     # mpv falls back to software for VP9/AV1 instead of software-decoding
-    # a 1080p H.264 file. Zero-copy overlay never presents on this vc4/KMS
-    # (2026-12-15), so the visible path stays v4l2m2m-copy.
+    # a 1080p H.264 file. rpi-ffmpeg exposes DRM_PRIME frames, so
+    # v4l2m2m (no -copy) presents straight from the HVS primary plane
+    # (service unit sets gpu-hwdec-interop=drmprime-overlay with swapped
+    # draw/video planes).
     h264 = (vcodec or "").lower() in ("", "h264", "avc", "avc1")
     with CAST_LOCK:
         STATE.session_gen += 1
@@ -3377,10 +3380,10 @@ def start_link_player(url, audio_url, title, vcodec="", skip_segments=None,
         STATE.watch_last_switch = time.time()
         STATE.link_duration = 0.0
         STATE.phase = PHASE_PLAYBACK_STARTING
-        # copy path: nocopy HW-overlay scanout is black on this Pi (owner-confirmed 2026-12-15)
-        _mpv_cmd("set_property", "hwdec", "v4l2m2m-copy" if h264 else "no")
+        # zero-copy V4L2 -> DRM_PRIME -> HVS primary plane (mpv issue #5405/#8545)
+        _mpv_cmd("set_property", "hwdec", "v4l2m2m" if h264 else "no")
         _apply_zoom(IPTV.get_global_zoom())
-        _mpv_cmd("set_property", "pause", False)  # WH024: cache-pause-initial governs the first hold
+        _mpv_cmd("set_property", "pause", False)  # no opening cache hold; start as soon as playable
         _mpv_cmd("set_property", "speed", 1)
         _set_loop(False)
         _ambient_props_off()  # WH026: slideshow props never leak into Watch
@@ -3391,13 +3394,13 @@ def start_link_player(url, audio_url, title, vcodec="", skip_segments=None,
         # see mpv_loadfile); set the same props before loading and
         # audio-add the separate track after.
         # WH024 watch mode: ONE mpv-native sliding window (no manual
-        # prebuffer, no full download). Cache is RAM-bounded (the Pi
-        # has ~320 MiB available: 150 MiB cap default, knob
-        # watchMaxBytesMiB); cache-pause-initial holds the FIRST load
-        # until watchInitialWait seconds are buffered (Lua gradient
-        # bar), steady state resumes at watchRebufferWait (10 s
-        # cushion). Mirror lanes reset every one of these props.
-        _watch_secs = int(_watch_knob("watchCacheSecs", 60))
+        # prebuffer, no full download, no opening hold). Cache is
+        # RAM-bounded (64 MiB default, knob watchMaxBytesMiB); 30 s
+        # readahead (knob watchCacheSecs) is a sliding window, not a
+        # start delay. cache-pause-initial is always off; a mid-stream
+        # stall resumes with watchRebufferWait (1 s default).
+        # Mirror lanes reset every one of these props.
+        _watch_secs = int(_watch_knob("watchCacheSecs", 30))
         # 64 MiB default (was 150): the 1 GB Pi must keep headroom for
         # the single mpv + system; settings.json can still override.
         _watch_mib = int(_watch_knob("watchMaxBytesMiB", 64))
@@ -3408,12 +3411,10 @@ def start_link_player(url, audio_url, title, vcodec="", skip_segments=None,
         _mpv_cmd("set_property", "demuxer-readahead-secs", str(_watch_secs))
         _mpv_cmd("set_property", "cache-on-disk", "no")
         _mpv_cmd("set_property", "cache-pause", "yes")
-        _mpv_cmd("set_property", "cache-pause-initial",
-                 "no" if (reresolve or fast) else "yes")
+        _mpv_cmd("set_property", "cache-pause-initial", "no")
         _mpv_cmd("set_property", "cache-pause-wait",
-                 "2" if fast else
-                 str(int(_watch_knob("watchRebufferWait", 10)) if reresolve
-                     else int(_watch_knob("watchInitialWait", 30))))
+                 "1" if fast else
+                 str(int(_watch_knob("watchRebufferWait", 1))))
         t0 = time.monotonic()
         _clear_audio_files()
         _mpv_cmd("set_property", "demuxer-lavf-format", "")
@@ -3429,20 +3430,19 @@ def start_link_player(url, audio_url, title, vcodec="", skip_segments=None,
         STATE.screen = "link"
         try:
             _mpv_cmd("script-message-to", "castpanel-stats", "watch-begin",
-                     "0" if reresolve else "1")
+                     "0")
         except Exception:
             pass
     # WH024 watch mode: mpv's native cache IS the sliding window now.
-    # cache-pause-initial (first load only) holds playback until
-    # watchInitialWait seconds are buffered \u2014 the Lua overlay draws the
-    # ONE full-screen gradient bar for exactly this hold; steady-state
-    # stalls only get the corner spinner (cache-pause-wait cushion).
-    # No manual prebuffer poll, no OSD text. The ack below still waits
-    # for REAL playback (paused-for-cache released), WH015 SS3 honesty;
-    # a resume load deliberately breaks out after 8 s so playback
-    # resumes onto the spinner instead of a frozen phone UI. The
-    # resume seek fires as soon as the demuxer reports a position
-    # (seeking while buffering is legal in mpv).
+    # No full-screen opening bar (cache-pause-initial=no): playback starts
+    # as soon as enough is buffered to play. Steady-state stalls only get
+    # the corner spinner (or nothing before first playback); no manual
+    # prebuffer poll, no OSD text. The ack below still waits for REAL
+    # playback (paused-for-cache released), WH015 SS3 honesty; a resume
+    # load deliberately breaks out after 8 s so playback resumes onto the
+    # corner spinner instead of a frozen phone UI. The resume seek fires
+    # as soon as the demuxer reports a position (seeking while buffering
+    # is legal in mpv).
     buf_deadline = t0 + (25 if reresolve else 75)
     seek_done = start_pos <= 5
     buffer_released = False
@@ -3661,13 +3661,13 @@ def _link_watcher(gen):
                     log("link skip segment %.1f-%.1f at %.1f" % (s, e, pos))
                     _mpv_cmd("seek", e, "absolute")
                     break
-        # First real playback of this load: steady-state cushion now
-        # (cache-pause-wait drops from the initial hold to 10 s).
+        # First real playback of this load: armed with the short
+        # steady-state cushion (1 s default, knob watchRebufferWait).
         if not STATE.watch_started and pos is not None:
             if _mpv_get("paused-for-cache") is False:
                 STATE.watch_started = True
                 _mpv_cmd("set_property", "cache-pause-wait",
-                         str(int(_watch_knob("watchRebufferWait", 10))))
+                         str(int(_watch_knob("watchRebufferWait", 1))))
                 log("link playback started (rebuffer cushion armed)")
         # ABR-lite metrics, 1 s cadence. Soft picture > freeze: steps
         # trade height for continuity, never frame-drops (WH021).
@@ -4162,6 +4162,27 @@ def _execute_remote_command(action, msg=None):
                            detail=str(exc)[:120])
 
 
+def _live_source_options():
+    streams = list(getattr(STATE, "live_streams", []) or [])
+    out = []
+    seen = set()
+    for i, st in enumerate(streams):
+        q = str(st.get("quality") or "").strip()
+        labels = st.get("labels") or []
+        if not q and isinstance(labels, list):
+            for lab in labels:
+                t = str(lab or "").strip()
+                if t.lower().endswith("p") and any(ch.isdigit() for ch in t):
+                    q = t
+                    break
+        label = q or ("Stream %d" % (i + 1))
+        if label in seen:
+            label = "%s (%d)" % (label, i + 1)
+        seen.add(label)
+        out.append({"index": i, "label": label, "quality": q})
+    return out
+
+
 def _send_iptv_state(state, title="", error="", message="", quality="",
                      codec="", codecWarning="", attempt=0,
                      source=None, sourceIndex=None, sourceCount=None):
@@ -4180,6 +4201,8 @@ def _send_iptv_state(state, title="", error="", message="", quality="",
         "codecWarning": codecWarning or "", "attempt": int(attempt or 0),
         "source": source or "", "sourceIndex": int(sourceIndex or 0),
         "sourceCount": int(sourceCount or 0),
+        "auto": bool(getattr(STATE, "live_auto", True)),
+        "sources": (_live_source_options() if state != "idle" else []),
     })
 
 
@@ -4212,6 +4235,8 @@ def _now_playing_summary():
         "source": (getattr(STATE, "live_source_name", "") if kind == "live" else ""),
         "sourceIndex": (getattr(STATE, "live_stream_idx", 0) if kind == "live" else 0),
         "sourceCount": (len(getattr(STATE, "live_streams", []) or []) if kind == "live" else 0),
+        "auto": bool(getattr(STATE, "live_auto", True)) if kind == "live" else False,
+        "sources": (_live_source_options() if kind == "live" else []),
     }
 
 
@@ -4330,7 +4355,7 @@ def _live_props():
     _mpv_cmd("set_property", "cache-pause", "no")
     _mpv_cmd("set_property", "cache-pause-initial", "no")
     _mpv_cmd("set_property", "cache-pause-wait", "2")
-    _mpv_cmd("set_property", "hwdec", "v4l2m2m-copy")
+    _mpv_cmd("set_property", "hwdec", "v4l2m2m")
     _mpv_cmd("set_property", "vid", "auto")
     _mpv_cmd("set_property", "aid", "auto")
     _mpv_cmd("set_property", "sid", "auto")
@@ -4425,7 +4450,7 @@ def _codec_warning(codec):
 
 
 def _switch_live_source(delta):
-    """Move to the previous or next source of the playing channel."""
+    """Move to the previous or next source (manual pick: Auto turns off)."""
     if not getattr(STATE, "link_active", False) or getattr(STATE, "link_kind", "") != "live":
         return {"ok": False, "error": "not_live"}
     streams = list(getattr(STATE, "live_streams", []) or [])
@@ -4438,12 +4463,61 @@ def _switch_live_source(delta):
     gen = STATE.session_gen
     name = STATE.link_title
     with CAST_LOCK:
-        STATE.live_stream_idx = new - 1
+        STATE.live_auto = False
+        STATE.live_stream_idx = new
         STATE.live_urls_left = []
         STATE.live_attempts = 0
+        STATE.phase = PHASE_PLAYBACK_STARTING
     threading.Thread(target=lambda: _live_recover(gen, name),
                      daemon=True, name="live-source-switch").start()
-    return {"ok": True, "starting": True}
+    return {"ok": True, "starting": True, "auto": False,
+            "sourceIndex": new}
+
+
+def _select_live_source(index):
+    """Manual quality/source pick: Auto turns off and only this source is
+    tried (no automatic walking through the other channel streams)."""
+    if not getattr(STATE, "link_active", False) or getattr(STATE, "link_kind", "") != "live":
+        return {"ok": False, "error": "not_live"}
+    streams = list(getattr(STATE, "live_streams", []) or [])
+    if not streams:
+        return {"ok": False, "error": "no_streams"}
+    try:
+        idx = int(index)
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "bad_index"}
+    if idx < 0 or idx >= len(streams):
+        return {"ok": False, "error": "out_of_range"}
+    gen = STATE.session_gen
+    name = STATE.link_title
+    with CAST_LOCK:
+        STATE.live_auto = False
+        STATE.live_stream_idx = idx
+        STATE.live_urls_left = []
+        STATE.live_attempts = 0
+        STATE.phase = PHASE_PLAYBACK_STARTING
+    threading.Thread(target=lambda: _live_recover(gen, name),
+                     daemon=True, name="live-source-select").start()
+    return {"ok": True, "starting": True, "auto": False,
+            "sourceIndex": idx}
+
+
+def _set_live_auto(enabled):
+    """Toggle automatic stream fallback. Manual picks turn it off; the
+    phone can turn it back on at any time."""
+    want = bool(enabled)
+    with CAST_LOCK:
+        STATE.live_auto = want
+    if (getattr(STATE, "link_active", False)
+            and getattr(STATE, "link_kind", "") == "live"):
+        state = ("playing"
+                 if STATE.phase == PHASE_PLAYBACK_ACTIVE else "starting")
+        _send_iptv_state(state, title=STATE.link_title,
+                         quality=getattr(STATE, "live_source_name", "") or "",
+                         codecWarning=getattr(STATE, "live_codec_warning", "") or "",
+                         attempt=getattr(STATE, "live_attempts", 0) or 0,
+                         source=getattr(STATE, "live_source_name", "") or "")
+    return {"ok": True, "auto": want}
 
 
 def live_play(channel_id="", stream_url="", title="", stream_index=0):
@@ -4597,7 +4671,10 @@ def _live_worker(channel_id, stream_url, title, stream_index=0, preferred_url=""
                 start_si = max(0, min(int(stream_index), len(streams) - 1))
             except (TypeError, ValueError):
                 start_si = 0
-        for si, st in enumerate(streams[start_si:8], start=start_si):
+        auto_mode = bool(getattr(STATE, "live_auto", True))
+        stream_slice = (streams[start_si:8] if auto_mode
+                        else streams[start_si:start_si + 1])
+        for si, st in enumerate(stream_slice, start=start_si):
             if STATE.session_gen != gen:
                 return
             attempts = _expand_live_stream(st)
@@ -4701,6 +4778,19 @@ def _live_watcher(gen, name):
         else:
             stalled_polls = 0
         if dead:
+            if not getattr(STATE, "live_auto", True):
+                log("live stream stalled/ended (manual, not switching): %s" % name)
+                with CAST_LOCK:
+                    if STATE.session_gen != gen:
+                        return
+                    STATE.live_error = "stream_lost"
+                    STATE.link_active = False
+                    STATE.link_kind = ""
+                    to_idle("manual live stream lost")
+                _send_iptv_state(
+                    "error", title=name, error="stream_lost",
+                    message="Manual stream stopped. Pick another quality or turn Auto on.")
+                return
             log("live stream stalled/ended: %s -> fallback" % name)
             if not _live_recover(gen, name):
                 return
@@ -4717,6 +4807,14 @@ def _live_recover(gen, name):
         with CAST_LOCK:
             if STATE.live_urls_left:
                 att = STATE.live_urls_left.pop(0)
+            elif not getattr(STATE, "live_auto", True):
+                # Manual: try the picked stream once (plus its HLS variants
+                # via live_urls_left), never walk to other streams.
+                if (STATE.live_attempts > 0
+                        or STATE.live_stream_idx < 0
+                        or STATE.live_stream_idx >= len(STATE.live_streams)):
+                    break
+                st = STATE.live_streams[STATE.live_stream_idx]
             else:
                 STATE.live_stream_idx += 1
                 if (STATE.live_stream_idx >= len(STATE.live_streams)
@@ -4894,7 +4992,7 @@ def _media_worker(path, name, rel):
             _live_props()
             _apply_zoom(IPTV.get_global_zoom())
             _mpv_cmd("set_property", "http-header-fields", [])
-            _mpv_cmd("set_property", "hwdec", "v4l2m2m-copy")
+            _mpv_cmd("set_property", "hwdec", "v4l2m2m")
             _mpv_cmd("set_property", "cache", "yes")
             _mpv_cmd("set_property", "cache-secs",
                      str(int(_watch_knob("mediaCacheSecs", 30))))
@@ -5167,6 +5265,54 @@ def _cec_status():
             if _cec_available() else "CEC is not available on this TV."}
 
 
+CEC_VOL_COND = threading.Condition()
+CEC_VOL_PENDING = 0
+CEC_VOL_WORKER = None
+
+
+def _cec_volume_step(step):
+    """Send ONE TV volume step (CEC, mpv fallback). Returns method used."""
+    if not _cec_available():
+        _mpv_cmd("add", "volume", 5 * step)
+        return "mpv"
+    ui = "volume-up" if step > 0 else "volume-down"
+    rc, out = _cec_run(["--playback", "--to", "0",
+                        "--user-control-pressed", "ui-cmd=" + ui], timeout=2)
+    if rc == 0 and "Not Acknowledged" not in out:
+        return "cec"
+    _mpv_cmd("add", "volume", 5 * step)
+    return "mpv"
+
+
+def _cec_volume_worker():
+    """Drain queued volume clicks in order. Keeping this off the HTTP
+    request threads means rapid clicks never pile up behind CEC_LOCK."""
+    global CEC_VOL_PENDING
+    while True:
+        with CEC_VOL_COND:
+            while CEC_VOL_PENDING == 0:
+                CEC_VOL_COND.wait()
+            step = 1 if CEC_VOL_PENDING > 0 else -1
+            CEC_VOL_PENDING -= step
+        try:
+            _cec_volume_step(step)
+        except Exception as exc:
+            log("cec volume step failed:", exc)
+        time.sleep(0.05)
+
+
+def _cec_volume_enqueue(step):
+    global CEC_VOL_PENDING, CEC_VOL_WORKER
+    with CEC_VOL_COND:
+        if CEC_VOL_WORKER is None or not CEC_VOL_WORKER.is_alive():
+            CEC_VOL_WORKER = threading.Thread(
+                target=_cec_volume_worker, daemon=True, name="cec-volume")
+            CEC_VOL_WORKER.start()
+        if abs(CEC_VOL_PENDING) < 60:
+            CEC_VOL_PENDING += int(step)
+        CEC_VOL_COND.notify()
+
+
 CEC_PLAYER_CMDS = {
     "play": ("play", {}),
     "pause": ("pause", {}),
@@ -5206,21 +5352,19 @@ def _cec_action(action):
                               else "The TV player did not answer")
         return out
     if action == "volume_up":
-        rc, out = _cec_run(["--playback", "--to", "0",
-                            "--user-control-pressed", "ui-cmd=volume-up"])
-        if rc == 0 and "Not Acknowledged" not in out:
-            return {"ok": True, "method": "cec", "cec": True}
-        _mpv_cmd("add", "volume", 5)
-        return {"ok": True, "method": "mpv", "cec": False,
-                "message": "TV did not answer CEC; TV player volume +5"}
+        if not _cec_available():
+            _mpv_cmd("add", "volume", 5)
+            return {"ok": True, "method": "mpv", "cec": False,
+                    "message": "TV player volume +5"}
+        _cec_volume_enqueue(1)
+        return {"ok": True, "method": "cec", "cec": True, "queued": True}
     if action == "volume_down":
-        rc, out = _cec_run(["--playback", "--to", "0",
-                            "--user-control-pressed", "ui-cmd=volume-down"])
-        if rc == 0 and "Not Acknowledged" not in out:
-            return {"ok": True, "method": "cec", "cec": True}
-        _mpv_cmd("add", "volume", -5)
-        return {"ok": True, "method": "mpv", "cec": False,
-                "message": "TV did not answer CEC; TV player volume -5"}
+        if not _cec_available():
+            _mpv_cmd("add", "volume", -5)
+            return {"ok": True, "method": "mpv", "cec": False,
+                    "message": "TV player volume -5"}
+        _cec_volume_enqueue(-1)
+        return {"ok": True, "method": "cec", "cec": True, "queued": True}
     if action == "mute":
         rc, out = _cec_run(["--playback", "--to", "0",
                             "--user-control-pressed", "ui-cmd=mute"])
@@ -8104,6 +8248,18 @@ class Handler(BaseHTTPRequestHandler):
         elif action in ("source_prev", "prev_source"):
             res = _switch_live_source(-1)
             self._json(200 if res.get("ok") else 400, res)
+        elif action in ("source_select", "select_source", "set_source"):
+            idx = data.get("index", data.get("sourceIndex", data.get("streamIndex", 0)))
+            res = _select_live_source(idx)
+            self._json(200 if res.get("ok") else 400, res)
+        elif action in ("set_auto", "auto", "source_auto"):
+            raw = data.get("enabled", data.get("auto", True))
+            if isinstance(raw, str):
+                want = raw.strip().lower() in ("1", "true", "yes", "on")
+            else:
+                want = bool(raw)
+            res = _set_live_auto(want)
+            self._json(200, res)
         elif action == "add_m3u":
             url = str(data.get("url") or "").strip()
             name = str(data.get("name") or "").strip()

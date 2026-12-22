@@ -37,6 +37,7 @@ import app.castpanel.net.LedClient
 import app.castpanel.net.LedStatus
 import app.castpanel.net.ScaleState
 import app.castpanel.net.IptvNow
+import app.castpanel.net.parseIptvSources
 import app.castpanel.net.MediaEntry
 import app.castpanel.net.MediaListing
 import app.castpanel.net.PairResult
@@ -243,6 +244,7 @@ class CastPanelState(context: Context) {
     private val _linkIsWeb = MutableStateFlow(false)
     val linkIsWeb: StateFlow<Boolean> = _linkIsWeb.asStateFlow()
     private var iptvSearchSeq = 0
+    private var liveVolumeJob: Job? = null
     private val _btStatus = MutableStateFlow<BtStatus?>(null)
     val btStatus: StateFlow<BtStatus?> = _btStatus.asStateFlow()
     private val _btError = MutableStateFlow<String?>(null)
@@ -814,6 +816,13 @@ class CastPanelState(context: Context) {
                 else prev?.source.orEmpty()
             val mergedIndex = if (incomingCount > 0) incomingIndex else (prev?.sourceIndex ?: 0)
             val mergedCount = if (incomingCount > 0) incomingCount else (prev?.sourceCount ?: 0)
+            val incomingSources = parseIptvSources(json.optJSONArray("sources"))
+            val sameChannel = prev != null &&
+                json.optString("channelId").ifBlank { prev.id } == prev.id
+            val mergedSources = if (incomingSources.isNotEmpty()) incomingSources
+                else if (sameChannel) prev?.sources.orEmpty() else emptyList()
+            val mergedAuto = if (json.has("auto")) json.optBoolean("auto", true)
+                else if (sameChannel) (prev?.auto ?: true) else true
             _iptvNow.value = IptvNow(
                 active = st == "starting" || st == "playing",
                 kind = "live",
@@ -827,6 +836,8 @@ class CastPanelState(context: Context) {
                 source = mergedSource,
                 sourceIndex = mergedIndex,
                 sourceCount = mergedCount,
+                auto = mergedAuto,
+                sources = mergedSources,
             )
             if (st == "playing") _iptvError.value = null
             if (st == "error") {
@@ -1400,10 +1411,13 @@ class CastPanelState(context: Context) {
                         // vanish between WS events.
                         if (now.active || cur == null || !cur.active) {
                             val prev = cur
-                            val merged = if (now.active && now.sourceCount <= 0 &&
-                                prev != null && prev.id == now.id && prev.sourceCount > 0) {
-                                now.copy(source = prev.source, sourceIndex = prev.sourceIndex,
-                                         sourceCount = prev.sourceCount)
+                            val merged = if (now.active && prev != null && prev.id == now.id) {
+                                now.copy(
+                                    source = if (now.source.isBlank()) prev.source else now.source,
+                                    sourceIndex = if (now.sourceCount <= 0) prev.sourceIndex else now.sourceIndex,
+                                    sourceCount = if (now.sourceCount <= 0) prev.sourceCount else now.sourceCount,
+                                    sources = if (now.sources.isEmpty()) prev.sources else now.sources,
+                                )
                             } else now
                             _iptvNow.value = merged
                             if (!merged.active) {
@@ -1563,7 +1577,35 @@ class CastPanelState(context: Context) {
     fun prevSource() {
         val target = ambientTarget() ?: return
         val (host, port) = target
+        _iptvNow.value = _iptvNow.value?.copy(auto = false)
         scope.launch(Dispatchers.IO) { iptvClient.prevSource(host, port) }
+    }
+
+    /** Pick an exact stream/quality manually; the Pi turns Auto off. */
+    fun selectIptvSource(index: Int) {
+        val target = ambientTarget() ?: return
+        val (host, port) = target
+        _iptvNow.value = _iptvNow.value?.copy(auto = false, state = "starting")
+        scope.launch(Dispatchers.IO) { iptvClient.selectSource(host, port, index) }
+    }
+
+    fun setIptvAuto(enabled: Boolean) {
+        val target = ambientTarget() ?: return
+        val (host, port) = target
+        _iptvNow.value = _iptvNow.value?.copy(auto = enabled)
+        scope.launch(Dispatchers.IO) { iptvClient.setAuto(host, port, enabled) }
+    }
+
+    /** Fast absolute player-volume slider (0..100); coalesces drag events. */
+    fun setPlayerVolume(value: Int) {
+        val target = ambientTarget() ?: return
+        val (host, port) = target
+        val v = value.coerceIn(0, 100)
+        liveVolumeJob?.cancel()
+        liveVolumeJob = scope.launch {
+            delay(60)
+            withContext(Dispatchers.IO) { iptvClient.setPlayerVolume(host, port, v) }
+        }
     }
 
     fun refreshScale() {
@@ -2160,9 +2202,9 @@ class CastPanelState(context: Context) {
         const val KEY_RECENT_LINKS = "recent_links_v1"
         const val RTSP_PORT = 8654
         const val LINK_RESOLVE_TIMEOUT_MS = 20_000L
-        // WH024: first playback now waits for mpv's native initial
-        // buffer (watchInitialWait=30 s ahead), so the honest ack can
-        // legitimately take ~a minute on a slow link.
+        // WH024: no opening buffer hold (cache-pause-initial=no); the
+        // honest ack waits only for real playback, but a slow link may
+        // still take a while to open the demuxer.
         const val LINK_ACK_TIMEOUT_MS = 120_000L
         const val LINK_STOP_TIMEOUT_MS = 3_000L
         const val LINK_WEB_ACK_TIMEOUT_MS = 90_000L
