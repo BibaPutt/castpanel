@@ -4,9 +4,9 @@
 
 # CastPanel
 
-**Turn a Raspberry Pi into the TV screen your phone controls.**
+**Make your old TV smart — cast from your phone.**
 
-CastPanel is a self-hosted casting setup: an Android app on your phone and a small receiver on a Raspberry Pi wired to your TV. Send links and YouTube videos, browse Live TV, play local movies, or leave the TV on a photo slideshow — all over your own LAN, with no cloud account in the middle.
+CastPanel gives any HDMI TV a smart upgrade: an Android app on your phone and a small receiver on a Raspberry Pi plugged into the TV. Send links and YouTube videos, browse Live TV, play local movies, or leave the TV on a photo slideshow — all over your own LAN, with no cloud account in the middle.
 
 ![Android 8.0+](https://img.shields.io/badge/Android-8.0%2B-3DDC84?logo=android&logoColor=white)
 ![Raspberry Pi 3B+](https://img.shields.io/badge/Raspberry%20Pi-3B%2B-C51A4A?logo=raspberrypi&logoColor=white)
