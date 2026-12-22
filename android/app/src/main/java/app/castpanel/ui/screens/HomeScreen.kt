@@ -627,28 +627,27 @@ fun HomeScreen(
             }
 
             Spacer(Modifier.height(10.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Spacer(Modifier.width(1.dp))
-                Text(
-                    text = when {
-                        connected -> "${pairedRow?.name ?: "Receiver"} · Connected"
-                        pairedRow != null -> "${pairedRow.name} · Paired"
-                        primaryRow != null -> "${primaryRow.name} · Not paired"
-                        else -> "No receiver"
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .clickable(onClick = onOpenReceivers)
-                        .padding(8.dp),
-                )
-                LaneChip(selected = lane, onSelected = { lane = it })
-            }
+            Text(
+                text = when {
+                    connected -> "${pairedRow?.name ?: "Receiver"} · Connected"
+                    pairedRow != null -> "${pairedRow.name} · Paired"
+                    primaryRow != null -> "${primaryRow.name} · Not paired"
+                    else -> "No receiver"
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .clickable(onClick = onOpenReceivers)
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+            )
+            Spacer(Modifier.height(6.dp))
+            LaneChip(
+                selected = lane,
+                onSelected = { lane = it },
+                modifier = Modifier.padding(horizontal = 8.dp),
+            )
 
             Spacer(Modifier.height(14.dp))
 

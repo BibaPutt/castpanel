@@ -4,12 +4,13 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.unit.dp
@@ -24,16 +25,17 @@ enum class CastLaneUi(val label: String, val chipLabel: String) {
 }
 
 /** Lane selector: one button per lane, one click to switch. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun LaneChip(
     selected: CastLaneUi,
     onSelected: (CastLaneUi) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    Row(
-        modifier = modifier,
+    FlowRow(
+        modifier = modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
-        verticalAlignment = Alignment.CenterVertically,
+        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         CastLaneUi.entries.forEach { lane ->
             val isSelected = lane == selected
@@ -42,6 +44,8 @@ fun LaneChip(
                 style = MaterialTheme.typography.labelLarge,
                 color = if (isSelected) MaterialTheme.colorScheme.onPrimary
                 else MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                softWrap = false,
                 modifier = Modifier
                     .clip(PillShape)
                     .background(
