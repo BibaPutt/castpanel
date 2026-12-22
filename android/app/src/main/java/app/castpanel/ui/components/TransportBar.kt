@@ -4,12 +4,18 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Forward10
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
@@ -17,6 +23,8 @@ import androidx.compose.material.icons.filled.Replay10
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.VolumeUp
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
@@ -33,6 +41,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 
 /**
@@ -94,6 +103,7 @@ private fun TransportGlyph(
 // WH025: BitChord-style player bar for a Watch session on the Pi.
 // Every value renders from the Pi's watch.status (WH015 \u00a73); a null
 // status (not synced yet) disables the bar rather than guessing.
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun WatchTransportBar(
     status: WatchStatusUi?,
@@ -103,7 +113,8 @@ fun WatchTransportBar(
     onSkipForward: () -> Unit = {},
     onSeekTo: (Double) -> Unit = {},
     onCycleSpeed: () -> Unit = {},
-    onToggleCaptions: () -> Unit = {},
+    onSelectCaption: (Int?) -> Unit = {},
+    onSelectAudio: (Int) -> Unit = {},
     onVolume: (Int) -> Unit = {},
 ) {
     val enabled = status != null
@@ -154,10 +165,25 @@ fun WatchTransportBar(
             )
             TransportGlyph(Icons.Filled.Forward10, "Forward 10 seconds", 42.dp, onSkipForward, enabled)
         }
-        Row(
-            modifier = Modifier.fillMaxWidth(),
+        val subTracks = status?.subtitles.orEmpty()
+        val audioTracks = status?.audioTracks.orEmpty()
+        val selectedSub = subTracks.firstOrNull { it.id == status?.sid }
+        val captionValue = when {
+            status?.sid == null -> "Off"
+            selectedSub != null -> selectedSub.label
+            else -> "Track ${status?.sid}"
+        }
+        val selectedAudio = audioTracks.firstOrNull { it.id == status?.aid }
+            ?: audioTracks.firstOrNull { it.selected }
+        val captionOptions = buildList<Pair<Int, String>> {
+            add(-1 to "Off")
+            subTracks.forEach { add(it.id to it.label) }
+        }
+        val audioOptions = audioTracks.map { it.id to it.label }
+        FlowRow(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
             horizontalArrangement = Arrangement.SpaceEvenly,
-            verticalAlignment = Alignment.CenterVertically,
+            verticalArrangement = Arrangement.Center,
         ) {
             TextButton(onClick = onCycleSpeed, enabled = enabled) {
                 Text(
@@ -166,14 +192,26 @@ fun WatchTransportBar(
                     color = MaterialTheme.colorScheme.onSurface,
                 )
             }
-            TextButton(onClick = onToggleCaptions, enabled = enabled) {
-                Text(
-                    text = "CC",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = if (status?.sid != null) MaterialTheme.colorScheme.primary
-                    else MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
+            TrackDropdown(
+                title = "Captions",
+                value = captionValue,
+                active = status?.sid != null,
+                enabled = enabled,
+                options = captionOptions,
+                currentId = status?.sid ?: -1,
+                emptyNote = if (subTracks.isEmpty()) "No captions offered by this stream" else null,
+                onPick = { id -> onSelectCaption(if (id < 0) null else id) },
+            )
+            TrackDropdown(
+                title = "Audio",
+                value = selectedAudio?.label ?: "Default",
+                active = selectedAudio != null,
+                enabled = enabled,
+                options = audioOptions,
+                currentId = selectedAudio?.id,
+                emptyNote = if (audioTracks.isEmpty()) "No selectable audio tracks" else null,
+                onPick = { id -> if (id > 0) onSelectAudio(id) },
+            )
         }
         Row(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
@@ -193,6 +231,78 @@ fun WatchTransportBar(
                 enabled = enabled,
                 modifier = Modifier.weight(1f).padding(start = 8.dp),
             )
+        }
+    }
+}
+
+@Composable
+private fun TrackDropdown(
+    title: String,
+    value: String,
+    active: Boolean,
+    enabled: Boolean,
+    options: List<Pair<Int, String>>,
+    currentId: Int?,
+    emptyNote: String?,
+    onPick: (Int) -> Unit,
+) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        TextButton(
+            onClick = { open = true },
+            enabled = enabled,
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+        ) {
+            Text(
+                text = "$title: $value",
+                style = MaterialTheme.typography.titleSmall,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+                color = if (active) MaterialTheme.colorScheme.primary
+                else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.widthIn(max = 168.dp),
+            )
+            Icon(
+                imageVector = Icons.Filled.ArrowDropDown,
+                contentDescription = "Choose $title",
+                tint = if (active) MaterialTheme.colorScheme.primary
+                else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(20.dp),
+            )
+        }
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            options.forEach { (id, label) ->
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            text = label,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    },
+                    leadingIcon = if (id == currentId) {
+                        {
+                            Icon(
+                                imageVector = Icons.Filled.Check,
+                                contentDescription = "Selected",
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    } else null,
+                    onClick = {
+                        open = false
+                        onPick(id)
+                    },
+                )
+            }
+            if (emptyNote != null) {
+                DropdownMenuItem(
+                    text = { Text(emptyNote, style = MaterialTheme.typography.bodySmall) },
+                    enabled = false,
+                    onClick = {},
+                )
+            }
         }
     }
 }

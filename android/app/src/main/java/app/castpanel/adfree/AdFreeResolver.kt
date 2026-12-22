@@ -242,6 +242,7 @@ object AdFreeResolver {
             is AudioStream -> bitrate
             else -> 0
         }
+        val audio = this as? AudioStream
         return StreamCandidate(
             url = content ?: "",
             isAudio = isAudio,
@@ -253,6 +254,8 @@ object AdFreeResolver {
             // carry it as the clen query param (stub URLs included).
             contentLength = contentLengthFromUrl(content ?: ""),
             fps = (this as? VideoStream)?.fps?.toInt() ?: 0,
+            lang = audio?.audioLocale?.language.orEmpty(),
+            audioTrackName = audio?.audioTrackName.orEmpty(),
         )
     }
 }

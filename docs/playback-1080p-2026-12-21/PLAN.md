@@ -142,3 +142,21 @@ Owner rule: Pi was streaming for viewers; no pushes/restarts/tests on Pi until i
   message above the Auto switch/source chips so the user can switch out of a
   bad stream without restarting the channel. Watcher token prevents duplicate
   watchdogs after a switch.
+
+## 2026-12-22 video options: stats overlay, captions, audio tracks, English default
+- TV debug stats overlay is now OFF by default. `videoStatsOverlay` in
+  `settings.json` (Pi) / `video_stats_overlay` SharedPreferences (phone) gates
+  `_stats_cmd`; toggle from Settings > Diagnostics ("TV video debug overlay")
+  or long-press the Home "CastPanel" wordmark. Phone syncs the value on every
+  control connect via `session.command stats`.
+- mpv `track-list` is exposed in `watch.status`: `subtitles`, `audio`, `sid`,
+  `aid`, `stats` (internal `nowplaying/idle/ambient.ass` excluded; labels use
+  language names, e.g. "Hindi", "English"). Remote commands `sid` (incl. off),
+  `aid`, and `stats` update mpv live.
+- Watch transport bar has Captions and Audio dropdowns (Off + every track the
+  stream offers). Captions default off (`sid no`), audio defaults to an English
+  track when one exists: `alang=en,eng,english` in the mpv service + link/live
+  props, plus `_apply_default_english_audio` after time-pos on link and on
+  live commit. YouTube resolver prefers an English separate audio stream.
+- Pi tests 39 OK (`tests.remote_cec_test tests.test_iptv`), Android
+  `testDebugUnitTest assembleDebug` OK.

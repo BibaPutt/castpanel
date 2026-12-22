@@ -322,6 +322,70 @@ class LiveManualFailureTests(unittest.TestCase):
         self.assertEqual(fail.call_args[0][2], "stream_lost")
 
 
+class MediaTrackTests(unittest.TestCase):
+    TRACKS = [
+        {"id": 1, "type": "video", "selected": True},
+        {"id": 1, "type": "audio", "title": "Original", "lang": "hi",
+         "codec": "aac", "channels": 2, "selected": True, "default": True},
+        {"id": 2, "type": "audio", "title": "", "lang": "en",
+         "codec": "aac", "channels": 6, "selected": False},
+        {"id": 1, "type": "sub", "title": "English", "lang": "en",
+         "codec": "subrip", "selected": False},
+        {"id": 2, "type": "sub", "title": "Hindi", "lang": "hi",
+         "codec": "subrip", "selected": True},
+        {"id": 3, "type": "sub", "external": True,
+         "external-filename": "/tmp/nowplaying.ass", "selected": False},
+    ]
+
+    def test_payload_lists_all_tracks_with_language_labels_and_filters_internal(self):
+        with mock.patch.object(receiverd, "_mpv_get",
+                               side_effect=lambda k: self.TRACKS
+                               if k == "track-list" else None):
+            tr = receiverd._media_track_payload()
+        self.assertEqual(tr["sid"], 2)
+        self.assertEqual(tr["aid"], 1)
+        self.assertEqual([t["id"] for t in tr["subtitles"]], [1, 2])
+        self.assertEqual([t["id"] for t in tr["audio"]], [1, 2])
+        self.assertEqual(tr["audio"][0]["label"], "Original (Hindi)")
+        self.assertEqual(tr["audio"][1]["label"], "English")
+        self.assertEqual(tr["subtitles"][0]["label"], "English")
+
+    def test_default_english_audio_selects_english_track(self):
+        tr = {"sid": None, "aid": 1, "subtitles": [],
+              "audio": [{"id": 1, "lang": "hi", "title": ""},
+                        {"id": 2, "lang": "en", "title": "English"}]}
+        with mock.patch.object(receiverd, "_media_track_payload", return_value=tr), \
+                mock.patch.object(receiverd, "_mpv_cmd") as mpv:
+            pick = receiverd._apply_default_english_audio()
+        self.assertEqual(pick, 2)
+        mpv.assert_called_once_with("set_property", "aid", 2)
+
+    def test_default_english_audio_keeps_existing_choice_if_already_english(self):
+        tr = {"sid": None, "aid": 2, "subtitles": [],
+              "audio": [{"id": 1, "lang": "hi", "title": ""},
+                        {"id": 2, "lang": "en", "title": ""}]}
+        with mock.patch.object(receiverd, "_media_track_payload", return_value=tr), \
+                mock.patch.object(receiverd, "_mpv_cmd") as mpv:
+            pick = receiverd._apply_default_english_audio()
+        self.assertEqual(pick, 2)
+        mpv.assert_not_called()
+
+    def test_stats_overlay_command_is_gated_by_owner_preference(self):
+        st = SimpleNamespace(video_stats=False)
+        with mock.patch.object(receiverd, "STATE", st), \
+                mock.patch.object(receiverd, "_mpv_cmd") as mpv:
+            receiverd._stats_cmd(True)
+            st.video_stats = True
+            receiverd._stats_cmd(True)
+            receiverd._stats_cmd(False)
+        self.assertEqual(
+            [c.args for c in mpv.call_args_list],
+            [("script-binding", "castpanel-stats-off"),
+             ("script-binding", "castpanel-stats-on"),
+             ("script-binding", "castpanel-stats-off")],
+        )
+
+
 class SystemPoweroffTests(unittest.TestCase):
     def test_poweroff_runs_sudo_helper(self):
         with mock.patch.object(receiverd.subprocess, "run") as run:

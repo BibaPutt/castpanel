@@ -23,7 +23,7 @@ CPUWeight=800
 # (watch notices); it is idle-disabled until receiverd enables it.
 # Restart=always is the T06 crash recovery: a dead mpv is restarted by
 # systemd and receiverd re-applies idle.
-ExecStart=/usr/bin/mpv --no-config --terminal=no --idle=yes --force-window=yes --vo=gpu --gpu-context=drm --drm-device=/dev/dri/card0 --drm-mode=1920x1080@60 --gpu-hwdec-interop=drmprime-overlay --drm-draw-plane=overlay --drm-drmprime-video-plane=primary --hwdec=v4l2m2m --profile=fast --gpu-dumb-mode=yes --ao=alsa --audio-device=alsa/plughw:CARD=vc4hdmi,DEV=0 --audio-buffer=0.5 --cache=no --demuxer-max-bytes=64MiB --demuxer-max-back-bytes=8MiB --image-display-duration=inf --osd-level=1 --osd-font-size=30 --osd-duration=5000 --video-sync=audio --script=/opt/castpanel/castpanel-stats.lua --input-ipc-server=/run/castpanel/mpv.sock
+ExecStart=/usr/bin/mpv --no-config --terminal=no --idle=yes --force-window=yes --vo=gpu --gpu-context=drm --drm-device=/dev/dri/card0 --drm-mode=1920x1080@60 --gpu-hwdec-interop=drmprime-overlay --drm-draw-plane=overlay --drm-drmprime-video-plane=primary --hwdec=v4l2m2m --profile=fast --gpu-dumb-mode=yes --ao=alsa --audio-device=alsa/plughw:CARD=vc4hdmi,DEV=0 --audio-buffer=0.5 --cache=no --demuxer-max-bytes=64MiB --demuxer-max-back-bytes=8MiB --image-display-duration=inf --osd-level=1 --osd-font-size=30 --osd-duration=5000 --video-sync=audio --alang=en,eng,english --script=/opt/castpanel/castpanel-stats.lua --input-ipc-server=/run/castpanel/mpv.sock
 Restart=always
 RestartSec=1
 

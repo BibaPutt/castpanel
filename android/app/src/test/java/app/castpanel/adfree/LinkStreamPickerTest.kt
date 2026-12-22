@@ -18,7 +18,10 @@ class LinkStreamPickerTest {
         bitrateKbps: Int = 2000,
         contentLength: Long = -1L,
         fps: Int = 0,
-    ) = StreamCandidate(url, isAudio, muxed, height, format, bitrateKbps, contentLength, fps)
+        lang: String = "",
+        audioTrackName: String = "",
+    ) = StreamCandidate(url, isAudio, muxed, height, format, bitrateKbps, contentLength, fps,
+        lang, audioTrackName)
 
     @Test
     fun `muxed mp4 at or under 1080p is preferred, highest height wins`() {
@@ -42,6 +45,24 @@ class LinkStreamPickerTest {
         assertTrue(link.muxed)
         assertEquals("h264", link.vcodec)
         assertEquals("aac", link.acodec)
+    }
+
+    @Test
+    fun `english audio is preferred over a higher bitrate non-English track`() {
+        val result = LinkStreamPicker.pick(
+            title = "T",
+            muxed = emptyList(),
+            videoOnly = listOf(cand(url = "http://x/v720", height = 720)),
+            audio = listOf(
+                cand(url = "http://x/hi", isAudio = true, format = "m4a", height = 0,
+                    bitrateKbps = 128, lang = "hi"),
+                cand(url = "http://x/en", isAudio = true, format = "m4a", height = 0,
+                    bitrateKbps = 64, lang = "en"),
+            ),
+            hlsUrl = null, dashMpdUrl = null, isLive = false,
+        )
+        val link = (result as ResolveResult.Success).link
+        assertEquals("http://x/en", link.audioUrl)
     }
 
     @Test

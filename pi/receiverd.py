@@ -319,6 +319,9 @@ class ReceiverState:
         self.watch_reresolve_attempts = 0
         self.watch_throttled = None   # last get_throttled parse (0 = clean)
         self.watch_throttled_at = 0.0
+        # Owner option: debug stats overlay on TV video (default off; the
+        # app settings switch and hidden long-press toggle it).
+        self.video_stats = bool(settings.get("videoStatsOverlay", False))
         self.link_duration = 0.0      # duration of the current link load
         # WH021 single-mpv runtime state + Task-4 measurement counters.
         self.screen = "boot"  # legacy compatibility: boot|idle|ambient|connecting|playing|audio|link
@@ -808,9 +811,23 @@ def _set_loop(loop):
 
 
 def _stats_cmd(on):
-    # Debug stats overlay (castpanel-stats.lua): on during link playback
-    # only (owner-requested visualization), off on every other screen.
-    _mpv_cmd("script-binding", "castpanel-stats-on" if on else "castpanel-stats-off")
+    # Debug stats overlay (castpanel-stats.lua): only when the owner turned
+    # it on (default off, hidden long-press / Settings switch in the app).
+    want = bool(on) and bool(getattr(STATE, "video_stats", False))
+    _mpv_cmd("script-binding", "castpanel-stats-on" if want else "castpanel-stats-off")
+
+
+def _persist_pi_setting(key, value):
+    try:
+        data = load_json(SETTINGS_PATH, {})
+        if not isinstance(data, dict):
+            data = {}
+        data[key] = value
+        save_json(SETTINGS_PATH, data)
+        if STATE is not None:
+            STATE.settings[key] = value
+    except Exception as exc:
+        log("persist setting %s failed: %s" % (key, exc))
 
 
 def _pin_mirror_profile(max_bytes="8MiB", back_bytes="2MiB"):
@@ -3420,6 +3437,7 @@ def start_link_player(url, audio_url, title, vcodec="", skip_segments=None,
         t0 = time.monotonic()
         _clear_audio_files()
         _mpv_cmd("set_property", "demuxer-lavf-format", "")
+        _mpv_cmd("set_property", "alang", "en,eng,english")
         if referrer:
             _mpv_cmd("set_property", "http-header-fields",
                      ["Referer: " + str(referrer)])
@@ -3517,9 +3535,155 @@ def start_link_player(url, audio_url, title, vcodec="", skip_segments=None,
             to_idle("link load failed")
             log("link load failed (no time-pos in 20s): %s" % url)
             return False, "link_unplayable"
+    if STATE.session_gen == gen:
+        try:
+            _apply_default_english_audio()
+            _mpv_cmd("set_property", "sid", "no")
+        except Exception:
+            pass
     _send_watch_status()
     _broadcast_snapshot()
     return True, ""
+
+
+_LANG_NAMES = {
+    "en": "English", "eng": "English",
+    "hi": "Hindi", "hin": "Hindi",
+    "mr": "Marathi", "mar": "Marathi",
+    "ta": "Tamil", "tam": "Tamil",
+    "te": "Telugu", "tel": "Telugu",
+    "bn": "Bengali", "ben": "Bengali",
+    "gu": "Gujarati", "guj": "Gujarati",
+    "pa": "Punjabi", "pan": "Punjabi",
+    "ur": "Urdu", "urd": "Urdu",
+    "kn": "Kannada", "kan": "Kannada",
+    "ml": "Malayalam", "mal": "Malayalam",
+    "or": "Odia", "ori": "Odia",
+    "as": "Assamese", "asm": "Assamese",
+    "sa": "Sanskrit", "san": "Sanskrit",
+    "es": "Spanish", "spa": "Spanish",
+    "fr": "French", "fre": "French", "fra": "French",
+    "de": "German", "ger": "German", "deu": "German",
+    "it": "Italian", "ita": "Italian",
+    "pt": "Portuguese", "por": "Portuguese",
+    "ru": "Russian", "rus": "Russian",
+    "ar": "Arabic", "ara": "Arabic",
+    "ja": "Japanese", "jpn": "Japanese",
+    "ko": "Korean", "kor": "Korean",
+    "zh": "Chinese", "zho": "Chinese", "chi": "Chinese",
+    "id": "Indonesian", "ind": "Indonesian",
+    "ms": "Malay", "may": "Malay", "msa": "Malay",
+    "tr": "Turkish", "tur": "Turkish",
+    "nl": "Dutch", "dut": "Dutch", "nld": "Dutch",
+    "pl": "Polish", "pol": "Polish",
+    "th": "Thai", "tha": "Thai",
+    "vi": "Vietnamese", "vie": "Vietnamese",
+    "fa": "Persian", "fas": "Persian", "per": "Persian",
+    "he": "Hebrew", "heb": "Hebrew",
+    "sw": "Swahili", "swa": "Swahili",
+}
+
+
+def _lang_code(lang):
+    return str(lang or "").strip().lower().replace("_", "-").split("-")[0]
+
+
+def _lang_name(lang):
+    code = _lang_code(lang)
+    if not code:
+        return ""
+    return _LANG_NAMES.get(code) or code.upper()
+
+
+def _track_label(t):
+    title = str(t.get("title") or "").strip()
+    lang = str(t.get("lang") or "").strip()
+    lang_name = _lang_name(lang)
+    if not title:
+        title = lang_name or "Track %s" % (t.get("id") or "?")
+    elif lang_name and lang_name.lower() not in title.lower():
+        title = "%s (%s)" % (title, lang_name)
+    if t.get("forced"):
+        title += " (forced)"
+    return title
+
+
+def _media_track_payload():
+    """All subtitle + audio tracks the current mpv file exposes, with
+    friendly labels (language name when the track has no title)."""
+    tracks = _mpv_get("track-list")
+    subs, audios = [], []
+    internal_subs = ("nowplaying.ass", "idle.ass", "ambient.ass")
+    if isinstance(tracks, list):
+        for t in tracks:
+            if not isinstance(t, dict):
+                continue
+            typ = t.get("type")
+            if typ not in ("sub", "audio"):
+                continue
+            try:
+                tid = int(t.get("id"))
+            except (TypeError, ValueError):
+                continue
+            if tid <= 0:
+                continue
+            ext = bool(t.get("external"))
+            ext_file = os.path.basename(str(t.get("external-filename") or ""))
+            if typ == "sub" and ext_file.lower() in internal_subs:
+                continue
+            item = {
+                "id": tid,
+                "label": _track_label(t),
+                "title": str(t.get("title") or ""),
+                "lang": str(t.get("lang") or ""),
+                "codec": str(t.get("codec") or ""),
+                "default": bool(t.get("default")),
+                "forced": bool(t.get("forced")),
+                "selected": bool(t.get("selected")),
+                "external": ext,
+            }
+            if typ == "audio":
+                item["channels"] = int(t.get("channels") or 0)
+                audios.append(item)
+            else:
+                subs.append(item)
+    sid_sel = next((t["id"] for t in subs if t.get("selected")), None)
+    aid_sel = next((t["id"] for t in audios if t.get("selected")), None)
+    return {"sid": sid_sel, "aid": aid_sel,
+            "subtitles": subs, "audio": audios}
+
+
+def _is_english_track(t):
+    lang = _lang_code(t.get("lang"))
+    title = str(t.get("title") or "").lower()
+    return lang in ("en", "eng") or "english" in title
+
+
+def _apply_default_english_audio():
+    """Default to an English audio track when the stream offers one;
+    otherwise mpv's own alang/auto choice stays."""
+    try:
+        tr = _media_track_payload()
+        audio = tr.get("audio") or []
+        if not audio:
+            return None
+        pick = None
+        for t in audio:
+            if _is_english_track(t):
+                pick = t
+                if t.get("default"):
+                    break
+        if pick is None:
+            return None
+        if tr.get("aid") == pick["id"]:
+            return pick["id"]
+        _mpv_cmd("set_property", "aid", pick["id"])
+        log("default English audio -> track %s (%s)"
+            % (pick["id"], pick.get("label") or pick.get("title") or ""))
+        return pick["id"]
+    except Exception as exc:
+        log("default English audio failed:", exc)
+        return None
 
 
 def _send_watch_status():
@@ -3530,11 +3694,9 @@ def _send_watch_status():
         if STATE is None or not STATE.link_active:
             return
         pos = _link_time_pos()
-        sid_v = _mpv_get("sid")
-        # mpv reports False/"no" with no subtitle track; bool is an int
-        # subclass in Python and track ids start at 1 — normalize both.
-        sid_n = sid_v if (isinstance(sid_v, int) and not isinstance(sid_v, bool)
-                          and sid_v > 0) else None
+        tracks = _media_track_payload()
+        sid_n = tracks.get("sid")
+        aid_n = tracks.get("aid")
         caps = _media_capabilities()
         _ws_broadcast({
             "type": "watch.status",
@@ -3545,6 +3707,10 @@ def _send_watch_status():
             "paused": _mpv_get("pause") is True,
             "speed": float(_mpv_get("speed") or 1),
             "sid": sid_n,
+            "aid": aid_n,
+            "subtitles": tracks.get("subtitles") or [],
+            "audio": tracks.get("audio") or [],
+            "stats": bool(getattr(STATE, "video_stats", False)),
             "title": STATE.link_title or "",
             "thumb": getattr(STATE, "link_thumb_url", "") or "",
             "isLive": bool(getattr(STATE, "link_is_live", False)),
@@ -4124,6 +4290,32 @@ def _execute_remote_command(action, msg=None):
             if not ok:
                 return _remote_ack(action, False, error="mpv_unavailable")
             return _remote_finish(action, True, sid=(None if val == "no" else val))
+        if action == "aid":
+            aid_v = msg.get("aid")
+            try:
+                if aid_v in (None, "auto"):
+                    val = "auto"
+                elif aid_v in ("off", -1, False):
+                    val = "no"
+                else:
+                    val = int(aid_v)
+            except (TypeError, ValueError):
+                return _remote_ack(action, False, error="bad_aid")
+            ok = _mpv_cmd("set_property", "aid", val)
+            if not ok:
+                return _remote_ack(action, False, error="mpv_unavailable")
+            return _remote_finish(action, True,
+                                  aid=(None if val in ("no", "auto") else val))
+        if action == "stats":
+            flag = msg.get("stats", msg.get("enabled", msg.get("on", True)))
+            if isinstance(flag, str):
+                want = flag.strip().lower() not in ("0", "false", "no", "off", "")
+            else:
+                want = bool(flag)
+            STATE.video_stats = want
+            _persist_pi_setting("videoStatsOverlay", want)
+            _stats_cmd(want)
+            return _remote_finish(action, True, stats=want)
         if action == "sub_add":
             sub_url = str(msg.get("url", ""))
             if not sub_url.startswith(("http://", "https://")):
@@ -4365,8 +4557,9 @@ def _live_props():
     _mpv_cmd("set_property", "cache-pause-wait", "2")
     _mpv_cmd("set_property", "hwdec", "v4l2m2m")
     _mpv_cmd("set_property", "vid", "auto")
+    _mpv_cmd("set_property", "alang", "en,eng,english")
     _mpv_cmd("set_property", "aid", "auto")
-    _mpv_cmd("set_property", "sid", "auto")
+    _mpv_cmd("set_property", "sid", "no")
     _watch_lua_end()
     _stats_cmd(False)
 
@@ -4683,6 +4876,10 @@ def _live_commit(gen, channel_id, name, att, attempts, ai, si, codec, warning):
     log("live playing after %d attempt(s): %s [%s] codec=%s%s"
         % (STATE.live_attempts, name, att.get("label", ""), codec or "?",
            " WARN: " + warning if warning else ""))
+    try:
+        _apply_default_english_audio()
+    except Exception:
+        pass
     show_osd_text(name, 4000)
     _send_iptv_state("playing", title=name, quality=att.get("label", ""),
                      codec=codec, codecWarning=warning,

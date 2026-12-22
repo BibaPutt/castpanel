@@ -88,6 +88,7 @@ fun SettingsScreen(
     onOpenLedPanel: () -> Unit = {},
 ) {
     val audioBitrate by state.audioBitrateKbps.collectAsState()
+    val videoStatsOverlay by state.videoStatsOverlay.collectAsState()
     var videoCap by remember { mutableStateOf(6) }
     var keepScreenOn by remember { mutableStateOf(false) }
     var diagnostics by remember { mutableStateOf(false) }
@@ -914,6 +915,13 @@ fun SettingsScreen(
 
         SectionTitle("Diagnostics")
         GlassCard(modifier = Modifier.fillMaxWidth()) {
+            SettingSwitchRow(
+                icon = Icons.Filled.Insights,
+                title = "TV video debug overlay",
+                subtitle = "Show FPS, codec and bitrate on TV videos",
+                checked = videoStatsOverlay,
+                onCheckedChange = { state.setVideoStatsOverlay(it) },
+            )
             SettingSwitchRow(
                 icon = Icons.Filled.Insights,
                 title = "Diagnostics",

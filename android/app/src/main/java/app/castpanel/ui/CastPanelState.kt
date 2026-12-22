@@ -92,6 +92,35 @@ sealed interface LinkUiState {
 /** WH025 PATCH: who the transport bar drives — exactly one, never both. */
 enum class ControlTarget { Phone, Pi }
 
+/** One selectable subtitle or audio track offered by the TV stream. */
+data class MediaTrackUi(
+    val id: Int,
+    val label: String,
+    val lang: String = "",
+    val codec: String = "",
+    val selected: Boolean = false,
+    val external: Boolean = false,
+)
+
+private fun parseMediaTracks(arr: JSONArray?): List<MediaTrackUi> {
+    if (arr == null) return emptyList()
+    val out = ArrayList<MediaTrackUi>(arr.length())
+    for (i in 0 until arr.length()) {
+        val o = arr.optJSONObject(i) ?: continue
+        val id = o.optInt("id", -1)
+        if (id <= 0) continue
+        out += MediaTrackUi(
+            id = id,
+            label = o.optString("label").ifBlank { "Track $id" },
+            lang = o.optString("lang"),
+            codec = o.optString("codec"),
+            selected = o.optBoolean("selected", false),
+            external = o.optBoolean("external", false),
+        )
+    }
+    return out
+}
+
 /** WH025: latest Pi watch.status snapshot (null = not synced yet). */
 data class WatchStatusUi(
     val positionSec: Double?,
@@ -100,6 +129,10 @@ data class WatchStatusUi(
     val speed: Float,
     val sid: Int?,
     val title: String,
+    val aid: Int? = null,
+    val subtitles: List<MediaTrackUi> = emptyList(),
+    val audioTracks: List<MediaTrackUi> = emptyList(),
+    val stats: Boolean = false,
 )
 
 /** One item from the source app's published playback queue. */
@@ -188,6 +221,13 @@ class CastPanelState(context: Context) {
         settingsPrefs.getInt(KEY_AUDIO_BITRATE_KBPS, 128).coerceIn(96, 192),
     )
     val audioBitrateKbps: StateFlow<Int> = _audioBitrateKbps.asStateFlow()
+
+    // TV debug stats overlay: off by default; Settings switch or hidden
+    // long-press on the Home wordmark toggles it and syncs to the Pi.
+    private val _videoStatsOverlay = MutableStateFlow(
+        settingsPrefs.getBoolean(KEY_VIDEO_STATS_OVERLAY, false),
+    )
+    val videoStatsOverlay: StateFlow<Boolean> = _videoStatsOverlay.asStateFlow()
 
     // WH018 B1/B3: persisted whitelist + mute toggle (WhitelistStore is the
     // source of truth; these flows mirror it for Compose).
@@ -736,10 +776,29 @@ class CastPanelState(context: Context) {
         control.onSessionState = { state, error, title, position, duration ->
             onLinkSessionState(state, error, title, position, duration)
         }
-        control.onWatchStatus = { position, duration, paused, speed, sid, title, _ ->
+        control.onWatchStatus = { position, duration, paused, speed, sid, aid, title, raw ->
             if (sid != null) lastSubSid = sid
-            _watchStatus.value =
-                WatchStatusUi(position, duration, paused, speed.toFloat(), sid, title)
+            _watchStatus.value = WatchStatusUi(
+                positionSec = position,
+                durationSec = duration,
+                paused = paused,
+                speed = speed.toFloat(),
+                sid = sid,
+                title = title,
+                aid = aid,
+                subtitles = parseMediaTracks(raw.optJSONArray("subtitles")),
+                audioTracks = parseMediaTracks(raw.optJSONArray("audio")),
+                stats = _videoStatsOverlay.value,
+            )
+        }
+        // Re-sync the TV stats overlay preference whenever the control link
+        // comes up (welcome -> Connected), so the Pi matches this phone.
+        scope.launch {
+            controlStatus.collect { st ->
+                if (st == ControlStatus.Connected) {
+                    control.sendJson(WsProtocol.commandStats(_videoStatsOverlay.value))
+                }
+            }
         }
         // Multi-device sync: the Pi pushes the authoritative snapshot on
         // connect and on every change, so a second phone mirrors the first.
@@ -774,6 +833,10 @@ class CastPanelState(context: Context) {
                         speed = (pb?.optDouble("speed", 1.0) ?: 1.0).toFloat(),
                         sid = _watchStatus.value?.sid,
                         title = snap.optString("title"),
+                        aid = _watchStatus.value?.aid,
+                        subtitles = _watchStatus.value?.subtitles.orEmpty(),
+                        audioTracks = _watchStatus.value?.audioTracks.orEmpty(),
+                        stats = _videoStatsOverlay.value,
                     )
                 } else if (kind == "idle") {
                     _watchStatus.value = null
@@ -1933,8 +1996,30 @@ class CastPanelState(context: Context) {
     fun watchToggleCaptions() {
         val sid = _watchStatus.value?.sid
         val next = if (sid != null) null else (lastSubSid ?: 1)
-        control.sendJson(WsProtocol.commandSid(next))
-        Log.i(TAG, "control target=pi: captions sid=$sid -> $next")
+        watchSelectCaption(next)
+    }
+
+    /** Sid null -> captions off; otherwise pick that stream subtitle track. */
+    fun watchSelectCaption(sid: Int?) {
+        val prev = _watchStatus.value?.sid
+        if (sid != null) lastSubSid = sid
+        control.sendJson(WsProtocol.commandSid(sid))
+        Log.i(TAG, "control target=pi: captions sid=$prev -> $sid")
+    }
+
+    /** Pick one of the stream's audio tracks (id from watch.status). */
+    fun watchSelectAudio(aid: Int) {
+        val prev = _watchStatus.value?.aid
+        control.sendJson(WsProtocol.commandAid(aid))
+        Log.i(TAG, "control target=pi: audio aid=$prev -> $aid")
+    }
+
+    /** Turn the TV video stats overlay on/off; persists locally and on Pi. */
+    fun setVideoStatsOverlay(enabled: Boolean) {
+        _videoStatsOverlay.value = enabled
+        settingsPrefs.edit().putBoolean(KEY_VIDEO_STATS_OVERLAY, enabled).apply()
+        control.sendJson(WsProtocol.commandStats(enabled))
+        Log.i(TAG, "tv debug overlay -> $enabled")
     }
 
     fun watchSetVolume(value: Int) {
@@ -2204,6 +2289,7 @@ class CastPanelState(context: Context) {
     private companion object {
         const val TAG = "CastPanelState"
         const val KEY_AUDIO_BITRATE_KBPS = "audio_bitrate_kbps"
+        const val KEY_VIDEO_STATS_OVERLAY = "video_stats_overlay"
         const val KEY_RECENT_LINKS = "recent_links_v1"
         const val RTSP_PORT = 8654
         const val LINK_RESOLVE_TIMEOUT_MS = 20_000L

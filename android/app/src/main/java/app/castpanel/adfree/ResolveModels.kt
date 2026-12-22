@@ -18,6 +18,9 @@ data class StreamCandidate(
     val contentLength: Long = -1L,
     /** Frames per second; 0 when the extractor reports none. */
     val fps: Int = 0,
+    /** Audio language/track metadata (empty for video muxed streams). */
+    val lang: String = "",
+    val audioTrackName: String = "",
 )
 
 data class ResolvedLink(
@@ -211,9 +214,15 @@ object LinkStreamPicker {
                 ),
             )
         }
+        // Default to an English audio track when the stream offers one
+        // (owner request 2026-12-22), then highest AAC bitrate.
+        fun isEnglishAudio(c: StreamCandidate): Boolean =
+            c.lang.lowercase().startsWith("en") ||
+                c.audioTrackName.lowercase().contains("english")
         val bestAudio = audio.filter { playable(it) && sane(it) }
             .sortedWith(
                 compareByDescending<StreamCandidate> { it.format == "m4a" || it.format == "mp4" }
+                    .thenByDescending { isEnglishAudio(it) }
                     .thenByDescending { it.bitrateKbps },
             ).firstOrNull()
         if (bestVideo != null && bestAudio != null) {

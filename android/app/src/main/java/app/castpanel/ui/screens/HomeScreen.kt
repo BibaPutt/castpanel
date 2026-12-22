@@ -8,9 +8,11 @@ import android.media.projection.MediaProjectionManager
 import android.provider.Settings as AndroidSettings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -92,6 +94,7 @@ import java.util.Locale
  * static placeholder until M2 session monitoring; receiver/connection
  * state below IS live (discovery + control socket, M1).
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun HomeScreen(
     state: CastPanelState,
@@ -128,6 +131,7 @@ fun HomeScreen(
     val linkIsWeb by state.linkIsWeb.collectAsState()
     val controlTarget by state.controlTarget.collectAsState()
     val watchStatus by state.watchStatus.collectAsState()
+    val videoStatsOverlay by state.videoStatsOverlay.collectAsState()
     val sharedLink by state.sharedLink.collectAsState()
     val artwork by state.artwork.collectAsState()
     val ambientStatus by state.ambientStatus.collectAsState()
@@ -347,6 +351,18 @@ fun HomeScreen(
                         style = MaterialTheme.typography.headlineSmall
                             .copy(fontWeight = FontWeight.Bold),
                         color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.combinedClickable(
+                            onClick = {},
+                            onLongClick = {
+                                val next = !videoStatsOverlay
+                                state.setVideoStatsOverlay(next)
+                                android.widget.Toast.makeText(
+                                    context,
+                                    "TV debug overlay ${if (next) "on" else "off"}",
+                                    android.widget.Toast.LENGTH_SHORT,
+                                ).show()
+                            },
+                        ),
                     )
                 }
                 Row(
@@ -517,7 +533,8 @@ fun HomeScreen(
                     onSkipForward = { state.watchSeekRel(10.0) },
                     onSeekTo = state::watchSeekTo,
                     onCycleSpeed = state::watchCycleSpeed,
-                    onToggleCaptions = state::watchToggleCaptions,
+                    onSelectCaption = state::watchSelectCaption,
+                    onSelectAudio = state::watchSelectAudio,
                     onVolume = state::watchSetVolume,
                 )
                 Spacer(Modifier.height(2.dp))

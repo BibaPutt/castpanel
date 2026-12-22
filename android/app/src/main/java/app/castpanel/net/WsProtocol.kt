@@ -127,6 +127,14 @@ internal object WsProtocol {
     fun commandSid(sid: Int?): JSONObject =
         sessionCommand("sid").put("sid", sid ?: -1)
 
+    /** Pick an audio track id from watch.status.audio. */
+    fun commandAid(aid: Int): JSONObject =
+        sessionCommand("aid").put("aid", aid)
+
+    /** TV video debug stats overlay on/off (persisted on the Pi). */
+    fun commandStats(enabled: Boolean): JSONObject =
+        sessionCommand("stats").put("stats", enabled)
+
     fun commandVolume(value: Int): JSONObject =
         sessionCommand("volume").put("value", value)
 

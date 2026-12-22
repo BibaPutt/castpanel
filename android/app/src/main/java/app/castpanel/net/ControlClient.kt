@@ -49,9 +49,10 @@ class ControlClient(
      *  WH024: idle carries the Pi position/duration for the bookmark. */
     @Volatile var onSessionState: ((state: String, error: String?, title: String?, position: Double, duration: Double) -> Unit)? = null
 
-    /** WH025: Pi watch.status pushes (1 Hz + on-change) for the Pi-routed bar. */
+    /** WH025: Pi watch.status pushes (1 Hz + on-change) for the Pi-routed bar.
+     *  [json] carries the full payload (aid/subtitles/audio/stats). */
     @Volatile var onWatchStatus: ((position: Double?, duration: Double, paused: Boolean,
-        speed: Double, sid: Int?, title: String, thumb: String) -> Unit)? = null
+        speed: Double, sid: Int?, aid: Int?, title: String, json: JSONObject) -> Unit)? = null
 
     /** WH024: Pi asks for a rung re-pick (ABR step/climb, expiry resume). */
     @Volatile var onWatchReresolve: ((rung: String, reason: String, position: Double) -> Unit)? = null
@@ -158,9 +159,10 @@ class ControlClient(
                         json.optDouble("duration", 0.0),
                         json.optBoolean("paused", false),
                         json.optDouble("speed", 1.0),
-                        if (json.isNull("sid")) null else json.optInt("sid"),
+                        if (json.isNull("sid")) null else json.optInt("sid").takeIf { it > 0 },
+                        if (json.isNull("aid")) null else json.optInt("aid").takeIf { it > 0 },
                         json.optString("title"),
-                        json.optString("thumb"),
+                        json,
                     )
                     "watch.reresolve" -> onWatchReresolve?.invoke(
                         json.optString("rung"),
