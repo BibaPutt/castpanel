@@ -823,8 +823,12 @@ class CastPanelState(context: Context) {
                 else if (sameChannel) prev?.sources.orEmpty() else emptyList()
             val mergedAuto = if (json.has("auto")) json.optBoolean("auto", true)
                 else if (sameChannel) (prev?.auto ?: true) else true
+            val hasSession = json.optString("channelId").isNotBlank() ||
+                json.optString("title").isNotBlank() || mergedSources.isNotEmpty()
+            val active = st == "starting" || st == "playing" ||
+                (st == "error" && hasSession)
             _iptvNow.value = IptvNow(
-                active = st == "starting" || st == "playing",
+                active = active,
                 kind = "live",
                 id = json.optString("channelId").ifBlank { prev?.id.orEmpty() },
                 title = json.optString("title").ifBlank { prev?.title.orEmpty() },
@@ -1571,6 +1575,7 @@ class CastPanelState(context: Context) {
     fun nextSource() {
         val target = ambientTarget() ?: return
         val (host, port) = target
+        _iptvNow.value = _iptvNow.value?.copy(auto = false)
         scope.launch(Dispatchers.IO) { iptvClient.nextSource(host, port) }
     }
 

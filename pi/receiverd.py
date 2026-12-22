@@ -297,6 +297,7 @@ class ReceiverState:
         # Live TV / local movies / web fallback (Phases 1-7)
         self.live_channel_id = ""
         self.live_error = None
+        self.live_error_message = ""
         self.live_codec_warning = ""
         self.live_streams = []
         self.live_stream_idx = 0
@@ -305,6 +306,7 @@ class ReceiverState:
         self.live_source_name = ""
         self.live_source_count = 0
         self.live_auto = True  # False after a manual source/quality pick
+        self.live_watch_token = 0  # supersede an older live watchdog
         self.media_path = ""
         self.media_title = ""
         # WH024 watch mode: ABR-lite ladder + resume bookkeeping.
@@ -3770,6 +3772,7 @@ def stop_link_player():
         STATE.link_kind = ""
         if was_live:
             STATE.live_error = None
+            STATE.live_error_message = ""
             STATE.live_codec_warning = ""
         if was_movie:
             STATE.media_path = ""
@@ -3907,8 +3910,10 @@ def _build_state_snapshot(rev=None):
         source = (STATE.link_source if kind != "iptv"
                   else (STATE.live_source_name or "iptv"))
         state = ("paused" if paused else
-                 ("playing" if STATE.phase == PHASE_PLAYBACK_ACTIVE
-                  else "starting"))
+                 ("error" if (kind == "iptv" and STATE.live_error
+                              and STATE.phase == PHASE_ERROR) else
+                  ("playing" if STATE.phase == PHASE_PLAYBACK_ACTIVE
+                   else "starting")))
         error = STATE.live_error if kind == "iptv" else None
         status = STATE.live_codec_warning if kind == "iptv" else ""
         media = {"channelId": STATE.live_channel_id if kind == "iptv" else "",
@@ -4223,13 +4228,16 @@ def _now_playing_summary():
         return {"active": False, "kind": "", "id": "", "title": "",
                 "state": "idle", "error": None, "codecWarning": "",
                 "mediaPath": ""}
-    st = "playing" if STATE.phase == PHASE_PLAYBACK_ACTIVE else "starting"
+    st = "error" if (kind == "live" and STATE.live_error) else (
+        "playing" if STATE.phase == PHASE_PLAYBACK_ACTIVE else "starting")
     return {
         "active": True, "kind": kind,
         "id": STATE.live_channel_id if kind == "live" else "",
         "title": STATE.link_title,
         "state": st,
         "error": STATE.live_error if kind == "live" else None,
+        "message": (getattr(STATE, "live_error_message", "") or ""
+                    if kind == "live" else ""),
         "codecWarning": (STATE.live_codec_warning if kind == "live" else ""),
         "mediaPath": STATE.media_path if kind == "movie" else "",
         "source": (getattr(STATE, "live_source_name", "") if kind == "live" else ""),
@@ -4460,13 +4468,19 @@ def _switch_live_source(delta):
     new = cur + int(delta)
     if new < 0 or new >= len(streams):
         return {"ok": False, "error": "out_of_range"}
-    gen = STATE.session_gen
     name = STATE.link_title
     with CAST_LOCK:
+        STATE.session_gen += 1
+        gen = STATE.session_gen
         STATE.live_auto = False
         STATE.live_stream_idx = new
         STATE.live_urls_left = []
         STATE.live_attempts = 0
+        STATE.live_error = None
+        STATE.live_error_message = ""
+        STATE.link_active = True
+        STATE.link_kind = "live"
+        STATE.screen = "live"
         STATE.phase = PHASE_PLAYBACK_STARTING
     threading.Thread(target=lambda: _live_recover(gen, name),
                      daemon=True, name="live-source-switch").start()
@@ -4488,13 +4502,19 @@ def _select_live_source(index):
         return {"ok": False, "error": "bad_index"}
     if idx < 0 or idx >= len(streams):
         return {"ok": False, "error": "out_of_range"}
-    gen = STATE.session_gen
     name = STATE.link_title
     with CAST_LOCK:
+        STATE.session_gen += 1
+        gen = STATE.session_gen
         STATE.live_auto = False
         STATE.live_stream_idx = idx
         STATE.live_urls_left = []
         STATE.live_attempts = 0
+        STATE.live_error = None
+        STATE.live_error_message = ""
+        STATE.link_active = True
+        STATE.link_kind = "live"
+        STATE.screen = "live"
         STATE.phase = PHASE_PLAYBACK_STARTING
     threading.Thread(target=lambda: _live_recover(gen, name),
                      daemon=True, name="live-source-select").start()
@@ -4508,11 +4528,32 @@ def _set_live_auto(enabled):
     want = bool(enabled)
     with CAST_LOCK:
         STATE.live_auto = want
+        retry = (want and getattr(STATE, "link_active", False)
+                 and getattr(STATE, "link_kind", "") == "live"
+                 and (STATE.phase == PHASE_ERROR or STATE.live_error))
+        if retry:
+            STATE.session_gen += 1
+            gen = STATE.session_gen
+            name = STATE.link_title
+            STATE.live_stream_idx = -1
+            STATE.live_urls_left = []
+            STATE.live_attempts = 0
+            STATE.live_error = None
+            STATE.live_error_message = ""
+            STATE.screen = "live"
+            STATE.phase = PHASE_PLAYBACK_STARTING
+    if retry:
+        threading.Thread(target=lambda: _live_recover(gen, name),
+                         daemon=True, name="live-auto-retry").start()
     if (getattr(STATE, "link_active", False)
             and getattr(STATE, "link_kind", "") == "live"):
         state = ("playing"
-                 if STATE.phase == PHASE_PLAYBACK_ACTIVE else "starting")
+                 if STATE.phase == PHASE_PLAYBACK_ACTIVE else
+                 ("error" if STATE.phase == PHASE_ERROR and STATE.live_error
+                  else "starting"))
         _send_iptv_state(state, title=STATE.link_title,
+                         error=STATE.live_error or "",
+                         message=getattr(STATE, "live_error_message", "") or "",
                          quality=getattr(STATE, "live_source_name", "") or "",
                          codecWarning=getattr(STATE, "live_codec_warning", "") or "",
                          attempt=getattr(STATE, "live_attempts", 0) or 0,
@@ -4565,6 +4606,50 @@ def _mpv_has_audio():
     return False
 
 
+def _live_fail_soft(gen, name, error, message):
+    """Keep the Live TV session alive after a failed stream so the phone
+    can pick another source instead of being kicked back to idle/ambient."""
+    with CAST_LOCK:
+        if STATE.session_gen != gen:
+            return False
+        STATE.live_error = error
+        STATE.live_error_message = message
+        STATE.link_active = True
+        STATE.link_kind = "live"
+        STATE.screen = "live"
+        STATE.phase = PHASE_ERROR
+        STATE.watch_started = False
+        source = getattr(STATE, "live_source_name", "") or ""
+        source_index = getattr(STATE, "live_stream_idx", 0)
+        source_count = len(getattr(STATE, "live_streams", []) or [])
+        try:
+            _mpv_cmd("stop")
+        except Exception:
+            pass
+        try:
+            show_osd_text("Stream failed. Pick another source.", 5000)
+        except Exception:
+            pass
+    log("live failed (kept session): %s [%s] %s: %s"
+        % (name, source or "?", error, message))
+    if STATE.session_gen != gen:
+        return False
+    _send_iptv_state("error", title=name, error=error, message=message,
+                     source=source, sourceIndex=source_index,
+                     sourceCount=source_count)
+    return False
+
+
+def _start_live_watcher(gen, name):
+    with CAST_LOCK:
+        if STATE.session_gen != gen:
+            return
+        STATE.live_watch_token += 1
+        token = STATE.live_watch_token
+    threading.Thread(target=_live_watcher, args=(gen, name, token),
+                     daemon=True, name="live-watch").start()
+
+
 def _live_commit(gen, channel_id, name, att, attempts, ai, si, codec, warning):
     with CAST_LOCK:
         if STATE.session_gen != gen:
@@ -4574,6 +4659,7 @@ def _live_commit(gen, channel_id, name, att, attempts, ai, si, codec, warning):
         STATE.link_title = name
         STATE.link_skip = []
         STATE.live_error = None
+        STATE.live_error_message = ""
         STATE.live_codec_warning = warning
         STATE.live_urls_left = attempts[ai + 1:]
         STATE.live_stream_idx = si
@@ -4604,8 +4690,7 @@ def _live_commit(gen, channel_id, name, att, attempts, ai, si, codec, warning):
                      source=att.get("label", "") or "",
                      sourceIndex=si,
                      sourceCount=len(getattr(STATE, "live_streams", []) or []))
-    threading.Thread(target=_live_watcher, args=(gen, name),
-                     daemon=True, name="live-watch").start()
+    _start_live_watcher(gen, name)
     return True
 
 
@@ -4646,6 +4731,7 @@ def _live_worker(channel_id, stream_url, title, stream_index=0, preferred_url=""
             STATE.link_title = name
             STATE.live_channel_id = channel_id or ""
             STATE.live_error = None
+            STATE.live_error_message = ""
             STATE.live_codec_warning = ""
             STATE.live_streams = streams
             STATE.live_stream_idx = 0
@@ -4690,6 +4776,7 @@ def _live_worker(channel_id, stream_url, title, stream_index=0, preferred_url=""
                 total += 1
                 with CAST_LOCK:
                     STATE.live_attempts = total
+                    STATE.live_source_name = att.get("label", "") or ""
                 _send_iptv_state("starting", title=name, attempt=total,
                                  quality=att.get("label", ""),
                                  source=att.get("label", "") or "",
@@ -4727,28 +4814,29 @@ def _live_worker(channel_id, stream_url, title, stream_index=0, preferred_url=""
                 _live_commit(gen, channel_id, name, att, attempts, ai, si,
                              codec or old_codec, warning)
                 return
-        with CAST_LOCK:
-            if STATE.session_gen != gen:
-                return
-            STATE.live_error = "unsupported_hevc" if rejected_hevc else "no_stream_worked"
-            STATE.link_kind = ""
-            to_idle("live failed")
-        log("live failed: %s (all %d attempts)" % (name, total))
         error = "unsupported_hevc" if rejected_hevc else "no_stream_worked"
         message = ("This channel only exposed HEVC/H.265 variants. Pi 3B+ has no "
                    "HEVC hardware decoder; choose an H.264 stream if available."
                    if rejected_hevc else
-                   "This channel did not play. All %d stream(s) failed." % total)
-        _send_iptv_state("error", title=name, error=error, message=message)
+                   "This stream did not play. Pick another source or turn Auto on.")
+        log("live failed: %s (all %d attempts)" % (name, total))
+        _live_fail_soft(gen, name, error, message)
+        return
     except Exception as exc:
         log("live worker crashed:", exc)
-        _send_iptv_state("error", title=title or "Live TV", error="internal",
-                         message="The TV could not start this channel.")
+        gen = locals().get("gen")
+        if gen is not None:
+            _live_fail_soft(gen, title or "Live TV", "internal",
+                            "The TV could not start this channel. Pick another source.")
+        else:
+            _send_iptv_state("error", title=title or "Live TV", error="internal",
+                             message="The TV could not start this channel.")
 
 
-def _live_watcher(gen, name):
+def _live_watcher(gen, name, token=None):
     """Watchdog: a dead or frozen live stream moves to the next URL /
-    stream automatically. If nothing plays, return to idle honestly."""
+    stream automatically in Auto mode; a manual stream stays in Live TV
+    with an error so the phone can pick another source."""
     last_pos = None
     last_move = time.time()
     stalled_polls = 0
@@ -4756,6 +4844,9 @@ def _live_watcher(gen, name):
         time.sleep(1.0)
         if (STATE.session_gen != gen or not STATE.link_active
                 or STATE.link_kind != "live"):
+            return
+        if (token is not None
+                and token != getattr(STATE, "live_watch_token", 0)):
             return
         now = time.time()
         pos = _link_time_pos()
@@ -4780,23 +4871,13 @@ def _live_watcher(gen, name):
         if dead:
             if not getattr(STATE, "live_auto", True):
                 log("live stream stalled/ended (manual, not switching): %s" % name)
-                with CAST_LOCK:
-                    if STATE.session_gen != gen:
-                        return
-                    STATE.live_error = "stream_lost"
-                    STATE.link_active = False
-                    STATE.link_kind = ""
-                    to_idle("manual live stream lost")
-                _send_iptv_state(
-                    "error", title=name, error="stream_lost",
-                    message="Manual stream stopped. Pick another quality or turn Auto on.")
+                _live_fail_soft(
+                    gen, name, "stream_lost",
+                    "This source stopped. Pick another source or turn Auto on.")
                 return
             log("live stream stalled/ended: %s -> fallback" % name)
-            if not _live_recover(gen, name):
-                return
-            last_pos = None
-            last_move = time.time()
-            stalled_polls = 0
+            _live_recover(gen, name)
+            return
 
 
 def _live_recover(gen, name):
@@ -4832,6 +4913,7 @@ def _live_recover(gen, name):
             continue
         with CAST_LOCK:
             STATE.live_attempts += 1
+            STATE.live_source_name = att.get("label", "") or ""
             STATE.phase = PHASE_PLAYBACK_STARTING
         _send_iptv_state("starting", title=name, attempt=STATE.live_attempts,
                          quality=att.get("label", ""),
@@ -4846,6 +4928,11 @@ def _live_recover(gen, name):
                     return False
                 STATE.live_codec_warning = warning
                 STATE.live_source_name = att.get("label", "") or ""
+                STATE.live_error = None
+                STATE.live_error_message = ""
+                STATE.link_active = True
+                STATE.link_kind = "live"
+                STATE.screen = "live"
                 STATE.phase = PHASE_PLAYBACK_ACTIVE
                 STATE.watch_started = True
             try:
@@ -4861,17 +4948,15 @@ def _live_recover(gen, name):
                              source=att.get("label", "") or "",
                              sourceIndex=getattr(STATE, "live_stream_idx", 0),
                              sourceCount=len(getattr(STATE, "live_streams", []) or []))
+            _start_live_watcher(gen, name)
             return True
-    with CAST_LOCK:
-        if STATE.session_gen != gen:
-            return True  # superseded by a new start
-        STATE.live_error = "stream_lost"
-        STATE.link_active = False
-        STATE.link_kind = ""
-        to_idle("live stream lost")
-    log("live stopped: %s (no working fallback)" % name)
-    _send_iptv_state("error", title=name, error="stream_lost",
-                     message="The channel stopped and no backup stream worked.")
+    if STATE.session_gen != gen:
+        return False
+    if getattr(STATE, "live_auto", True):
+        message = "The channel stopped and no backup stream worked. Pick another source."
+    else:
+        message = "This source did not play. Pick another source or turn Auto on."
+    _live_fail_soft(gen, name, "stream_lost", message)
     return False
 
 

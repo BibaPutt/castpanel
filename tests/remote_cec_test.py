@@ -5,6 +5,7 @@ import sys
 import threading
 import time
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "pi"))
@@ -217,6 +218,108 @@ class CecLockTests(unittest.TestCase):
             for t in threads:
                 t.join()
         self.assertEqual(peak[0], 1)
+
+
+class LiveManualFailureTests(unittest.TestCase):
+    def _state(self, **over):
+        base = dict(
+            session_gen=3, link_active=True, link_kind="live",
+            screen="live", phase=receiverd.PHASE_PLAYBACK_STARTING,
+            watch_started=True, live_source_name="720p",
+            live_stream_idx=0,
+            live_streams=[{"url": "http://bad", "quality": "720p"}],
+            live_urls_left=[], live_attempts=0, live_auto=False,
+            live_error=None, live_error_message="", live_watch_token=0,
+            live_codec_warning="", live_channel_id="c1", link_title="Channel",
+        )
+        base.update(over)
+        return SimpleNamespace(**base)
+
+    def test_fail_soft_keeps_live_session_and_sources(self):
+        st = self._state(session_gen=3, live_auto=False)
+        with mock.patch.object(receiverd, "STATE", st), \
+                mock.patch.object(receiverd, "_mpv_cmd") as mpv, \
+                mock.patch.object(receiverd, "show_osd_text"), \
+                mock.patch.object(receiverd, "to_idle") as idle, \
+                mock.patch.object(receiverd, "_send_iptv_state") as send:
+            res = receiverd._live_fail_soft(
+                3, "Channel", "no_stream_worked", "Pick another source.")
+        self.assertFalse(res)
+        self.assertTrue(st.link_active)
+        self.assertEqual(st.link_kind, "live")
+        self.assertEqual(st.screen, "live")
+        self.assertEqual(st.phase, receiverd.PHASE_ERROR)
+        self.assertEqual(st.live_error, "no_stream_worked")
+        self.assertEqual(st.live_error_message, "Pick another source.")
+        mpv.assert_called_once_with("stop")
+        idle.assert_not_called()
+        self.assertEqual(send.call_args[0][0], "error")
+        self.assertEqual(send.call_args.kwargs["message"],
+                         "Pick another source.")
+
+    def test_select_bumps_generation_clears_error_and_starts_recover(self):
+        st = self._state(
+            session_gen=7, phase=receiverd.PHASE_ERROR,
+            live_error="stream_lost", live_error_message="failed",
+            live_streams=[{"url": "http://a"}, {"url": "http://b"}],
+            live_stream_idx=0, live_auto=False)
+        started = []
+
+        class FakeThread:
+            def __init__(self, target=None, args=(), **kw):
+                self.target, self.args = target, args
+
+            def start(self):
+                started.append(self)
+
+        with mock.patch.object(receiverd, "STATE", st), \
+                mock.patch.object(receiverd.threading, "Thread", FakeThread), \
+                mock.patch.object(receiverd, "_live_recover") as recover:
+            res = receiverd._select_live_source(1)
+            self.assertTrue(res["ok"])
+            self.assertEqual(len(started), 1)
+            started[0].target(*started[0].args)
+        self.assertEqual(st.session_gen, 8)
+        self.assertEqual(st.live_stream_idx, 1)
+        self.assertFalse(st.live_auto)
+        self.assertIsNone(st.live_error)
+        self.assertEqual(st.live_error_message, "")
+        recover.assert_called_once_with(8, "Channel")
+
+    def test_manual_recover_failure_soft_fails_not_idle(self):
+        st = self._state(
+            session_gen=4, live_auto=False, live_stream_idx=1,
+            live_streams=[{"url": "http://a"}, {"url": "http://bad"}])
+        with mock.patch.object(receiverd, "STATE", st), \
+                mock.patch.object(receiverd, "_expand_live_stream",
+                                  return_value=[{"url": "http://bad",
+                                                 "label": "720p"}]), \
+                mock.patch.object(receiverd, "_live_try_attempt",
+                                  return_value=(False, "timeout")), \
+                mock.patch.object(receiverd, "_send_iptv_state"), \
+                mock.patch.object(receiverd, "to_idle") as idle, \
+                mock.patch.object(receiverd, "_live_fail_soft") as fail:
+            res = receiverd._live_recover(4, "Channel")
+        self.assertFalse(res)
+        idle.assert_not_called()
+        fail.assert_called_once()
+        self.assertEqual(fail.call_args[0][2], "stream_lost")
+        self.assertIn("Pick another source", fail.call_args[0][3])
+
+    def test_manual_watcher_dead_soft_fails_not_idle(self):
+        st = self._state(session_gen=5, live_auto=False, live_watch_token=2)
+        with mock.patch.object(receiverd, "STATE", st), \
+                mock.patch.object(receiverd.time, "sleep"), \
+                mock.patch.object(receiverd, "_link_time_pos",
+                                  return_value=None), \
+                mock.patch.object(receiverd, "_mpv_get",
+                                  side_effect=lambda k: k == "eof-reached"), \
+                mock.patch.object(receiverd, "_live_fail_soft") as fail, \
+                mock.patch.object(receiverd, "to_idle") as idle:
+            receiverd._live_watcher(5, "Channel", 2)
+        idle.assert_not_called()
+        fail.assert_called_once()
+        self.assertEqual(fail.call_args[0][2], "stream_lost")
 
 
 class SystemPoweroffTests(unittest.TestCase):

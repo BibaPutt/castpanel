@@ -127,3 +127,18 @@ Owner rule: Pi was streaming for viewers; no pushes/restarts/tests on Pi until i
   hardware. Verify after push: mpv starts (no restart loop), picture via
   overlay, `frame-drop-count` flat at 1080p30, no full-screen Buffering card,
   `display-fps: 60`.
+
+## 2026-12-22 live manual failure UX (pushed)
+- Manual stream failure used to call `to_idle` and drop `link_active`, so the
+  phone lost the source chips and every retry kicked the TV to idle/ambient.
+- `_live_fail_soft` now keeps the live session (`link_active=True`,
+  `kind=live`, `phase=ERROR`, sources/auto/index preserved), stops only the
+  mpv file, and sends `iptv.state=error` with the message + source list.
+- Manual watcher death and exhausted `_live_recover` use `_live_fail_soft`
+  instead of `to_idle`; source select/next/prev bump `session_gen` (cancels
+  old load/watchdog), clear the error, and retry immediately. Auto toggle
+  on a failed session restarts fallback from stream 0.
+- Android treats error states with a live session as active, shows the error
+  message above the Auto switch/source chips so the user can switch out of a
+  bad stream without restarting the channel. Watcher token prevents duplicate
+  watchdogs after a switch.

@@ -216,6 +216,7 @@ private fun NowCard(
                 text = when (now.state) {
                     "starting" -> "Starting on the TV…"
                     "playing" -> "Playing on the TV"
+                    "error" -> "Stream failed on the TV"
                     else -> now.state
                 },
                 style = MaterialTheme.typography.bodySmall,
@@ -225,6 +226,14 @@ private fun NowCard(
                 Spacer(Modifier.height(6.dp))
                 Text(
                     text = now.codecWarning,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = AccentRed,
+                )
+            }
+            if (now.state == "error" && now.message.isNotBlank()) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = now.message,
                     style = MaterialTheme.typography.bodySmall,
                     color = AccentRed,
                 )
