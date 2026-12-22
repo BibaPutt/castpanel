@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/logo.svg" width="104" alt="CastPanel logo">
+<img src="docs/logo.png" width="112" alt="CastPanel logo">
 
 # CastPanel
 
@@ -174,3 +174,9 @@ CastPanel is licensed under **[GPL-3.0](LICENSE)**. The Android app links [NewPi
 ## Credits
 
 Built by [Arshdeep Singh (BibaPutt)](https://github.com/BibaPutt). Thanks to the open-source projects whose public behaviour and documentation informed parts of the design — listed with their licenses in `third_party/NOTICE.md` — and to the mpv, FFmpeg, NewPipeExtractor and iptv-org communities.
+
+---
+
+<p align="center">
+  <sub><b>#Android</b> · <b>#Kotlin</b> · <b>#JetpackCompose</b> · <b>#RaspberryPi</b> · <b>#Python</b> · <b>#Casting</b> · <b>#LiveTV</b> · <b>#IPTV</b> · <b>#mpv</b> · <b>#HDMICEC</b> · <b>#AmbientPhotos</b> · <b>#SelfHosted</b> · <b>#HomeLab</b> · <b>#CastPanel</b></sub>
+</p>

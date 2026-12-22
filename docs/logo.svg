@@ -1,6 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108" role="img" aria-label="CastPanel logo">
-  <!-- Same glyph as android/app/src/main/res/drawable/ic_launcher_foreground.xml -->
-  <rect x="2" y="2" width="104" height="104" rx="26" fill="#0d0d0f"/>
-  <path fill="#fa2d48" d="M78,30 L30,30 A6,6 0,0 0,24 36 L24,72 A6,6 0,0 0,30 78 L46,78 L46,84 L62,84 L62,78 L78,78 A6,6 0,0 0,84 72 L84,36 A6,6 0,0 0,78 30 Z"/>
-  <path fill="#0d0d0f" d="M47,44 L65,54 L47,64 Z"/>
-</svg>
