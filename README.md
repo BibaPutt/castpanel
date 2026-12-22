@@ -14,6 +14,8 @@ CastPanel gives any HDMI TV a smart upgrade: an Android app on your phone and a 
 ![Kotlin Compose](https://img.shields.io/badge/Android-Kotlin%20%2B%20Compose-7F52FF?logo=kotlin&logoColor=white)
 ![License GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue)
 
+**[Download the latest release](https://github.com/BibaPutt/castpanel/releases/latest)** — phone APK + Pi receiver zip.
+
 <img src="pi/nowplaying-preview.png" width="720" alt="CastPanel TV now-playing card">
 
 <sub>On the TV — the now-playing card drawn by the receiver (design preview).</sub>
