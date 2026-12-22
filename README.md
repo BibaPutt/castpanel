@@ -149,7 +149,7 @@ castpanel/
 │  ├─ castpanel-stats.lua   optional TV watch-stats overlay
 │  ├─ boot-tuning.sh        optional boot-time trimming
 │  └─ settings.json         receiver name/ports template
-├─ docs/                    guides, screenshots and dated engineering notes
+├─ docs/                    guides, screenshots and logo
 ├─ tests/                   Python unit tests and Pi deploy/setup/test helpers
 ├─ third_party/NOTICE.md    attribution and dependency licenses
 └─ LICENSE                  GPL-3.0

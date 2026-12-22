@@ -9,7 +9,7 @@ This page covers the local checks, the Pi deploy/setup helpers and the test harn
 | `android/` | Gradle project. `./gradlew` wrapper is committed. `local.properties` is machine-specific and ignored. |
 | `pi/` | Receiver files that get installed to `/home/cast/castpanel` on the Pi. See [pi/README.md](../pi/README.md). |
 | `tests/` | Python unit tests (`remote_cec_test.py`, `test_iptv.py`), Pi deploy/setup scripts, live probing scripts and `tests/e2e/` (device test harness). |
-| `docs/` | User guides (this set), screenshots and dated engineering notes. |
+| `docs/` | User guides (this set), screenshots and the logo. |
 | `third_party/NOTICE.md` | Pattern references, linked dependencies, license notes. |
 
 ## 1. Python checks (no Pi or phone needed)
@@ -131,7 +131,7 @@ To test the WebSocket control path directly from the Pi, a minimal script can re
 
 ## 6. Housekeeping
 
-- Read-only engineering notes in the repo root (`OWNER-LOG.md`, `STATUS-REPORT-2026-12-14.md`, `PROGRESS-FOR-REVIEW-2026-12-15.md`, `WH021-REPORT-2026-12-15.md`, `LIVE-TV-REPORT-2026-12-17.md`, `S-CR0-EVIDENCE-2026-12-14.md`) and the dated `docs/*-2026-*` folders are historical records. They are intentionally left in place; the README and this guide set describe the current state where they differ (for example, the old README's "Milestone 1 only" status is obsolete).
+- Working notes (owner logs, dated status/QA reports, plan/result folders) are not kept in the repository — the guides in `docs/` are the single documentation set, and git history holds earlier states. Keep new working notes out of git (or in an ignored local folder).
 - `.gitignore` excludes builds, `.venv`, `__pycache__`, local session dumps and the original planning folder. Keep APKs, keystores, `local.properties` and real credentials out of git.
 - Never commit edited copies of `third_party/NOTICE.md` obligations away: if you add a new pattern reference or dependency, record its license there. The Android app's GPL-3.0 license (matching NewPipeExtractor) is in [`LICENSE`](../LICENSE).
 - When changing the mpv unit or `castpanel-stats.lua`, reinstall them into `/etc/systemd/system/` and `/opt/castpanel/` on the Pi, then `systemctl daemon-reload` and restart the player. `deploy_pi_receiver.py` only deploys the two Python files.

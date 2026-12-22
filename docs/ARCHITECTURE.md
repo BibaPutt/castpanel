@@ -306,7 +306,7 @@ These are the constraints that shaped the code:
 
 ## 11. Why not Chromecast / CastV2?
 
-An early design note considered speaking the Google Cast protocol. It was not adopted: the Cast SDK and Play Services validate the receiver with Google-signed certificates and the Cast TLS stack, so a self-signed local receiver is rejected by real Cast senders (documented in the project's `S-CR0-EVIDENCE-2026-12-14.md`). CastPanel therefore uses its own small protocol (`_castpanel._tcp` mDNS, HTTP/WS on 8787, token pairing) and its own app, and does not claim Cast compatibility.
+An early design note considered speaking the Google Cast protocol. It was not adopted: the Cast SDK and Play Services validate the receiver with Google-signed certificates and the Cast TLS stack, so a self-signed local receiver is rejected by real Cast senders (confirmed during early testing). CastPanel therefore uses its own small protocol (`_castpanel._tcp` mDNS, HTTP/WS on 8787, token pairing) and its own app, and does not claim Cast compatibility.
 
 ## 12. Related documents
 
@@ -315,4 +315,3 @@ An early design note considered speaking the Google Cast protocol. It was not ad
 - [ANDROID-APP.md](ANDROID-APP.md) — phone build, permissions and screens.
 - [DEVELOPMENT.md](DEVELOPMENT.md) — tests and deployment helpers.
 - [third_party/NOTICE.md](../third_party/NOTICE.md) — pattern references and dependency licenses.
-- Dated engineering notes under `docs/` (`improvements-2026-12-20/`, `playback-1080p-2026-12-21/`, `remote-youtube-fix-2026-12-17/`, `led-panel-2026-12-19/`) record the measurements and decisions behind specific changes.
