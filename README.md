@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/logo.svg" width="104" alt="CastPanel logo">
+
 # CastPanel
 
 **Turn a Raspberry Pi into the TV screen your phone controls.**
