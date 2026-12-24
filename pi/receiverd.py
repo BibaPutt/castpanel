@@ -328,6 +328,7 @@ class ReceiverState:
         self.screen = "boot"  # legacy compatibility: boot|idle|ambient|connecting|playing|audio|link
         self.phase = PHASE_BOOT  # authoritative state machine state
         self.ambient_retry_at = 0.0
+        self.ambient_idle_retry_at = 0.0
         self.ambient_last_fail = None
         self.session_gen = 0  # bumped per session start/stop (writer guard)
         self.live_queue = None
@@ -2430,11 +2431,13 @@ def _ambient_osd_loop():
     rotation, pair-state change, or an hourly weather refresh.
     (The old osd-msg1 plain-text line is gone; ASS carries it.)"""
     last_key = None
+    idle_since = None
     while True:
         time.sleep(0.5)
         try:
             if STATE.screen != "ambient":
                 last_key = None
+                idle_since = None
                 STATE.ambient_order = None
                 # Recover automatically when ambient is desired, photos exist,
                 # and no playback owns the TV. Bounded retry; no flicker.
@@ -2447,8 +2450,36 @@ def _ambient_osd_loop():
                 continue
             if (STATE.link_pending or STATE.link_active or STATE.casting):
                 last_key = None
+                idle_since = None
                 continue
             path = _mpv_get("path")
+            if not path:
+                # Field (2026-12-25): TV off -> HDMI disconnect drops mpv to
+                # idle; turning the TV back on leaves screen="ambient" with
+                # an empty mpv (preview 503 forever). Reload the slideshow
+                # once the display is connected again, throttled so a TV that
+                # is still off does not spin.
+                now_m = time.monotonic()
+                if idle_since is None:
+                    idle_since = now_m
+                if (now_m - idle_since >= 2.0
+                        and _display_connected()
+                        and _mpv_get("idle-active") is True
+                        and STATE.ambient_enabled
+                        and not STATE.link_pending
+                        and not STATE.link_active
+                        and not STATE.casting
+                        and now_m - getattr(STATE, "ambient_idle_retry_at", 0.0)
+                        >= AMBIENT_RETRY_SECONDS):
+                    STATE.ambient_idle_retry_at = now_m
+                    idle_since = None
+                    log("ambient playback lost (mpv idle); reloading slideshow")
+                    to_idle("ambient playback lost")
+                    last_key = None
+                    continue
+                last_key = None
+                continue
+            idle_since = None
             # Only paint the slideshow ASS over an actual slideshow photo.
             # A stream/idle card path here means a link start is mid-flight:
             # sub-adding the pairing-code ASS over video was field bug
