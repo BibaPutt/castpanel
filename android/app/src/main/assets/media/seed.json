@@ -1,0 +1,95 @@
+{
+  "_comment": "Bundled free-to-watch shelf. Only URLs verified reachable from the build network on 2026-12-24 (Mux test streams, Unified Streaming, W3C media, Shaka demo assets). Used so Play on phone and Play on TV can be verified without any third-party provider.",
+  "shelves": [
+    {
+      "id": "free",
+      "title": "Free to watch",
+      "items": [
+        {
+          "key": "demo:bbb-hls",
+          "kind": "Movie",
+          "title": "Big Buck Bunny (HLS)",
+          "overview": "Open Blender Foundation short delivered as adaptive HLS - the standard cast test stream.",
+          "year": "2008",
+          "rating": 8.1,
+          "genres": ["Animation", "Comedy"],
+          "language": "en",
+          "source": "Public Domain",
+          "directUrl": "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8"
+        },
+        {
+          "key": "demo:bbb-trailer",
+          "kind": "Movie",
+          "title": "Big Buck Bunny - trailer",
+          "overview": "Short MP4 trailer of the open Blender Foundation film, served by W3C.",
+          "year": "2008",
+          "rating": 8.0,
+          "genres": ["Animation", "Short"],
+          "language": "en",
+          "source": "Public Domain",
+          "directUrl": "https://media.w3.org/2010/05/bunny/trailer.mp4"
+        },
+        {
+          "key": "demo:sintel-trailer",
+          "kind": "Movie",
+          "title": "Sintel - trailer",
+          "overview": "A lonely young woman searches for the dragon she once nursed back to health. Open Blender Foundation film trailer.",
+          "year": "2010",
+          "rating": 7.7,
+          "genres": ["Animation", "Fantasy"],
+          "language": "en",
+          "source": "Public Domain",
+          "directUrl": "https://media.w3.org/2010/05/sintel/trailer.mp4"
+        },
+        {
+          "key": "demo:tears-of-steel-hls",
+          "kind": "Movie",
+          "title": "Tears of Steel (HLS)",
+          "overview": "Warriors and scientists stage an intervention in Amsterdam to save the world from robots. Open Blender Foundation short, HLS stream.",
+          "year": "2012",
+          "rating": 6.5,
+          "genres": ["Sci-Fi", "Action"],
+          "language": "en",
+          "source": "Public Domain",
+          "directUrl": "https://demo.unified-streaming.com/k8s/features/stable/video/tears-of-steel/tears-of-steel.ism/.m3u8"
+        },
+        {
+          "key": "demo:tears-of-steel-mux",
+          "kind": "Movie",
+          "title": "Tears of Steel (Mux HLS)",
+          "overview": "Same open short from the Mux test-stream set - second CDN for testing failover and resume.",
+          "year": "2012",
+          "rating": 6.5,
+          "genres": ["Sci-Fi", "Action"],
+          "language": "en",
+          "source": "Public Domain",
+          "directUrl": "https://test-streams.mux.dev/tos_ismc/main.m3u8"
+        },
+        {
+          "key": "demo:bbb-dark-truths",
+          "kind": "Movie",
+          "title": "Big Buck Bunny - Dark Truths (multi-audio HLS)",
+          "overview": "Shaka demo asset: the open short with several audio tracks - use it to test the audio-track picker on phone and TV.",
+          "year": "2008",
+          "rating": 8.0,
+          "genres": ["Animation", "Short"],
+          "language": "en",
+          "source": "Public Domain",
+          "directUrl": "https://storage.googleapis.com/shaka-demo-assets/bbb-dark-truths-hls/hls.m3u8"
+        },
+        {
+          "key": "demo:w3c-sample",
+          "kind": "Movie",
+          "title": "W3C sample clip",
+          "overview": "Small MP4 sample clip served by W3C - fastest possible smoke test for Play on phone and Play on TV.",
+          "year": "2010",
+          "rating": 6.0,
+          "genres": ["Short"],
+          "language": "en",
+          "source": "Public Domain",
+          "directUrl": "https://media.w3.org/2010/05/video/movie_300.mp4"
+        }
+      ]
+    }
+  ]
+}

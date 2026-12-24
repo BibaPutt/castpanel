@@ -2,6 +2,7 @@ package app.castpanel.ui.screens
 
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -23,8 +24,8 @@ import androidx.compose.material.icons.filled.Cast
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Headset
 import androidx.compose.material.icons.filled.Image
-import androidx.compose.material.icons.filled.Lightbulb
 import androidx.compose.material.icons.filled.Insights
+import androidx.compose.material.icons.filled.SettingsRemote
 import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -85,14 +86,13 @@ fun SettingsScreen(
     state: CastPanelState,
     modifier: Modifier = Modifier,
     onOpenPhotos: () -> Unit = {},
-    onOpenLedPanel: () -> Unit = {},
+    onOpenRemote: () -> Unit = {},
 ) {
     val audioBitrate by state.audioBitrateKbps.collectAsState()
     val videoStatsOverlay by state.videoStatsOverlay.collectAsState()
     var videoCap by remember { mutableStateOf(6) }
     var keepScreenOn by remember { mutableStateOf(false) }
     var diagnostics by remember { mutableStateOf(false) }
-    var manualMode by remember { mutableStateOf(false) }
 
     val rows by state.rows.collectAsState()
     val controlStatus by state.controlStatus.collectAsState()
@@ -109,15 +109,14 @@ fun SettingsScreen(
     val linkState by state.linkState.collectAsState()
     val btStatus by state.btStatus.collectAsState()
     val btError by state.btError.collectAsState()
-    val ledStatus by state.ledStatus.collectAsState()
-    val ledError by state.ledError.collectAsState()
 
-    Column(
-        modifier = modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 20.dp),
-    ) {
+    Box(modifier = modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp),
+        ) {
         Spacer(Modifier.height(18.dp))
         Text(
             text = "Settings",
@@ -126,46 +125,8 @@ fun SettingsScreen(
         )
         Spacer(Modifier.height(22.dp))
 
-        SectionTitle("LED Panel")
-        GlassCard(modifier = Modifier.fillMaxWidth()) {
-            SettingRow(
-                icon = Icons.Filled.Lightbulb,
-                title = "LED PANEL (TAP)",
-                subtitle = ledStatus?.let { "${it.mode.replaceFirstChar { c -> c.uppercase() }} � ${it.channels.joinToString(" + ") { it.replaceFirstChar { c -> c.uppercase() } }}" } ?: "Ambient Flow � All three",
-                onClick = onOpenLedPanel,
-            )
-            if (ledError != null) {
-                Text(ledError!!, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
-            }
-        }
-        Spacer(Modifier.height(12.dp))
-
         SectionTitle("Receiver")
-        GlassCard(modifier = Modifier.fillMaxWidth()) {
-            SettingRow(
-                icon = Icons.Filled.Tv,
-                title = pairedRow?.name ?: "Not paired",
-                subtitle = if (pairedRow != null) {
-                    if (manualMode) "Manual IP" else "Auto · ${pairedRow.host}"
-                } else {
-                    "Pair a receiver from the Receivers tab"
-                },
-            )
-            Spacer(Modifier.height(14.dp))
-            SegmentedRow(
-                options = listOf("Auto", "Manual IP"),
-                selected = if (manualMode) "Manual IP" else "Auto",
-                onSelected = { manualMode = it == "Manual IP" },
-            )
-            Spacer(Modifier.height(14.dp))
-            SquirclePill(
-                text = if (pairedRow != null) "Reset pairing token" else "No paired receiver",
-                style = PillStyle.Secondary,
-                enabled = pairedRow != null,
-                modifier = Modifier.fillMaxWidth(),
-                onClick = state::forget,
-            )
-        }
+        ReceiverSection(state)
 
         Spacer(Modifier.height(24.dp))
         SectionTitle("Bluetooth audio")
@@ -1055,6 +1016,27 @@ fun SettingsScreen(
 
         // Clearance so the last card can scroll fully above the nav insets.
         Spacer(Modifier.height(36.dp))
+        }
+
+        // Floating remote shortcut: stays on top while Settings scrolls.
+        Box(
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(top = 14.dp, end = 16.dp)
+                .size(48.dp)
+                .clip(CircleShape)
+                .background(MaterialTheme.colorScheme.surfaceVariant)
+                .border(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f), CircleShape)
+                .clickable(onClick = onOpenRemote),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = Icons.Filled.SettingsRemote,
+                contentDescription = "Remote",
+                tint = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.size(24.dp),
+            )
+        }
     }
 }
 

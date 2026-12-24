@@ -19,6 +19,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.ExitToApp
 import androidx.compose.material.icons.filled.FastForward
 import androidx.compose.material.icons.filled.FastRewind
@@ -32,6 +33,7 @@ import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PowerSettingsNew
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
@@ -40,6 +42,7 @@ import androidx.compose.material.icons.filled.VolumeDown
 import androidx.compose.material.icons.filled.VolumeOff
 import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
@@ -80,6 +83,7 @@ import app.castpanel.ui.components.SquirclePill
 fun TvRemoteScreen(
     state: CastPanelState,
     modifier: Modifier = Modifier,
+    onBack: (() -> Unit)? = null,
 ) {
     val rows by state.rows.collectAsState()
     val controlStatus by state.controlStatus.collectAsState()
@@ -103,13 +107,23 @@ fun TvRemoteScreen(
         Spacer(Modifier.height(16.dp))
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            if (onBack != null) {
+                IconButton(onClick = onBack, modifier = Modifier.size(40.dp)) {
+                    Icon(
+                        imageVector = Icons.Filled.ArrowBack,
+                        contentDescription = "Back to Settings",
+                        tint = MaterialTheme.colorScheme.onSurface,
+                    )
+                }
+                Spacer(Modifier.width(4.dp))
+            }
             Text(
                 text = "TV Remote",
                 style = MaterialTheme.typography.displaySmall,
                 color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.weight(1f),
             )
             Text(
                 text = when {
@@ -123,8 +137,10 @@ fun TvRemoteScreen(
         }
         Spacer(Modifier.height(4.dp))
         Text(
-            text = "TV keys go through the Pi over HDMI (CEC) to the Toshiba TV. " +
-                "Play/Pause/Stop/Skip control the TV player while something is playing.",
+            text = "Pi power reboots or shuts down the CastPanel Pi (the receiver). " +
+                "TV keys go through the Pi over HDMI (CEC) to the Toshiba TV, and " +
+                "Play/Pause/Stop/Skip control the TV player while something is playing. " +
+                "The TV is switched on or off with its own remote (or the TV standby row).",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -154,14 +170,59 @@ fun TvRemoteScreen(
         }
 
         Spacer(Modifier.height(12.dp))
+        // Pi power = the receiver (CastPanel Pi): reboot / safely power off.
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             KeyLabel(
-                label = "TV off",
+                label = "Pi off",
                 icon = Icons.Filled.PowerSettingsNew,
                 danger = true,
+                enabled = connected,
+                onClick = { state.powerOffPi() },
+                modifier = Modifier.weight(1f),
+            )
+            KeyLabel(
+                label = "Pi reboot",
+                icon = Icons.Filled.Refresh,
+                enabled = connected,
+                onClick = { state.rebootPi() },
+                modifier = Modifier.weight(1f),
+            )
+            KeyLabel(
+                label = "Back",
+                icon = Icons.Filled.ExitToApp,
+                onClick = { press("exit") },
+                modifier = Modifier.weight(1f),
+            )
+        }
+        Spacer(Modifier.height(6.dp))
+        Text(
+            text = if (connected) {
+                "Pi power controls the CastPanel Pi (the receiver), not the TV screen."
+            } else {
+                "Connect to the Pi to use Pi power."
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+
+        // TV standby through the Pi's HDMI-CEC adapter (secondary row).
+        Spacer(Modifier.height(10.dp))
+        Text(
+            text = "TV (HDMI-CEC)",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(6.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            KeyLabel(
+                label = "TV standby",
+                icon = Icons.Filled.PowerSettingsNew,
                 onClick = { press("tv_off") },
                 modifier = Modifier.weight(1f),
             )
@@ -169,12 +230,6 @@ fun TvRemoteScreen(
                 label = "TV on",
                 icon = Icons.Filled.PowerSettingsNew,
                 onClick = { press("tv_on") },
-                modifier = Modifier.weight(1f),
-            )
-            KeyLabel(
-                label = "Back",
-                icon = Icons.Filled.ExitToApp,
-                onClick = { press("exit") },
                 modifier = Modifier.weight(1f),
             )
         }
@@ -565,12 +620,14 @@ private fun RemoteKey(
     modifier: Modifier = Modifier,
     primary: Boolean = false,
     danger: Boolean = false,
+    enabled: Boolean = true,
     content: @Composable () -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
     val shape = RoundedCornerShape(18.dp)
     val background = if (primary) scheme.onSurface else scheme.surfaceVariant
     val foreground = when {
+        !enabled -> scheme.onSurfaceVariant.copy(alpha = 0.5f)
         primary -> scheme.surface
         danger -> scheme.error
         else -> scheme.onSurface
@@ -582,9 +639,9 @@ private fun RemoteKey(
             .background(background)
             .then(
                 if (primary) Modifier
-                else Modifier.border(1.dp, scheme.outline, shape),
+                else Modifier.border(1.dp, scheme.outline.copy(alpha = if (enabled) 1f else 0.4f), shape),
             )
-            .clickable(role = Role.Button, onClick = onClick)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .padding(horizontal = 8.dp, vertical = 8.dp),
         contentAlignment = Alignment.Center,
     ) {
@@ -602,12 +659,14 @@ private fun KeyLabel(
     modifier: Modifier = Modifier,
     primary: Boolean = false,
     danger: Boolean = false,
+    enabled: Boolean = true,
 ) {
     RemoteKey(
         onClick = onClick,
         modifier = modifier,
         primary = primary,
         danger = danger,
+        enabled = enabled,
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,

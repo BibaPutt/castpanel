@@ -69,6 +69,11 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
     // M1: HTTP pairing + WebSocket control (PLAN.md §7), coroutines for state.
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    // Movies & TV: in-app phone player (ExoPlayer + HLS + PlayerView overlay).
+    implementation("androidx.media3:media3-exoplayer:1.11.1")
+    implementation("androidx.media3:media3-exoplayer-hls:1.11.1")
+    implementation("androidx.media3:media3-ui:1.11.1")
+    implementation("androidx.media3:media3-datasource-okhttp:1.11.1")
     // Lane AF-2 (PLAN SS6.5): phone-side YouTube link resolver, pinned.
     implementation("com.github.TeamNewPipe:NewPipeExtractor:v0.27.1") {
         exclude(group = "org.mozilla", module = "rhino-engine")

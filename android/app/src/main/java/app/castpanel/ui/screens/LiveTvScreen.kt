@@ -51,6 +51,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.hapticfeedback.HapticFeedback
@@ -390,6 +391,20 @@ private fun NowCard(
     Spacer(Modifier.height(10.dp))
 }
 
+// Live TV sports hub: chip label -> channel-name query keyword.
+// '|' means OR on the Pi (f1|formula matches "F1" or "Formula").
+private val SPORT_FILTERS: List<Pair<String, String>> = listOf(
+    "Cricket" to "cricket",
+    "Football" to "football",
+    "F1 / Racing" to "f1|formula",
+    "Tennis" to "tennis",
+    "Basketball" to "basketball",
+    "Combat" to "ufc|boxing|wwe|fight",
+)
+
+private fun sportKeyword(label: String): String =
+    SPORT_FILTERS.firstOrNull { it.first == label }?.second ?: ""
+
 @Composable
 private fun ChannelsSection(state: CastPanelState, meta: app.castpanel.net.IptvMeta?) {
     val items by state.iptvItems.collectAsState()
@@ -400,7 +415,14 @@ private fun ChannelsSection(state: CastPanelState, meta: app.castpanel.net.IptvM
     val now by state.iptvNow.collectAsState()
     val cecNotice by state.cecNotice.collectAsState()
     var query by remember { mutableStateOf(filters.q) }
+    // Selected sport chip; "" = none. Local UI state, saved across rotation.
+    var activeSport by rememberSaveable { mutableStateOf("") }
     val hasRefresh = (meta?.lastRefreshSec ?: 0.0) > 0.0
+
+    // Sport chips set the Pi query directly; mirror it back into the search box.
+    LaunchedEffect(filters.q) {
+        if (filters.q != query) query = filters.q
+    }
 
     LaunchedEffect(query) {
         if (query != filters.q) {
@@ -448,7 +470,13 @@ private fun ChannelsSection(state: CastPanelState, meta: app.castpanel.net.IptvM
         item(key = "search") {
             OutlinedTextField(
                 value = query,
-                onValueChange = { query = it },
+                onValueChange = { typed ->
+                    query = typed
+                    // Typing your own search leaves the sport shortcut.
+                    if (activeSport.isNotEmpty() && typed.trim() != sportKeyword(activeSport)) {
+                        activeSport = ""
+                    }
+                },
                 label = { Text("Search channels") },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
@@ -459,6 +487,51 @@ private fun ChannelsSection(state: CastPanelState, meta: app.castpanel.net.IptvM
             val cats = meta?.categories.orEmpty().take(16)
             val countries = meta?.countries.orEmpty().take(14)
             val langs = meta?.languages.orEmpty().take(10)
+            // ---- Sports hub quick filters (above the category chips) ----
+            val sportsOn = "sports" in filters.categories
+            Text(
+                text = "Live sports \u2014 pick a sport to filter free IPTV channels",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(6.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                FilterChip("All sports", activeSport.isEmpty() && sportsOn) {
+                    if (activeSport.isNotEmpty()) {
+                        // Leaving a sport: drop its keyword query, keep Sports on.
+                        activeSport = ""
+                        state.setIptvQuery("")
+                        if (!sportsOn) state.toggleIptvCategory("sports")
+                    } else {
+                        state.toggleIptvCategory("sports")
+                    }
+                }
+                SPORT_FILTERS.forEach { (label, keyword) ->
+                    FilterChip(label, activeSport == label) {
+                        if (activeSport == label) {
+                            // Tapping the active sport again clears only the query.
+                            activeSport = ""
+                            state.setIptvQuery("")
+                        } else {
+                            activeSport = label
+                            if (!sportsOn) state.toggleIptvCategory("sports")
+                            state.setIptvQuery(keyword)
+                        }
+                    }
+                }
+                if (filters.q.trim().equals("cricket", ignoreCase = true)) {
+                    FilterChip("India", "IN" in filters.countries) {
+                        state.toggleIptvCountry("IN")
+                    }
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+            // ---- Category / country / language chips ----
             if (cats.isNotEmpty()) {
                 Row(
                     modifier = Modifier

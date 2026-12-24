@@ -1177,9 +1177,16 @@ class Catalogue:
         if my:
             where.append("EXISTS(SELECT 1 FROM my_tv m WHERE m.channel_id=c.id)")
         if q:
-            where.append("(c.name LIKE ? ESCAPE '\\' OR c.alt_names LIKE ? ESCAPE '\\')")
-            pat = "%" + _like_escape(q) + "%"
-            args += [pat, pat]
+            # '|' separates OR alternatives ("f1|formula" -> f1 OR formula).
+            # A plain query stays one term, exactly as before. LIKE is already
+            # case-insensitive for ASCII in SQLite.
+            terms = _query_terms(q) or [str(q)]
+            where.append("(" + " OR ".join(
+                "(c.name LIKE ? ESCAPE '\\' OR c.alt_names LIKE ? ESCAPE '\\')"
+                for _ in terms) + ")")
+            for term in terms:
+                pat = "%" + _like_escape(term) + "%"
+                args += [pat, pat]
         if countries:
             where.append("c.country IN (%s)" % ",".join("?" * len(countries)))
             args += [str(x).upper() for x in countries]
@@ -1515,6 +1522,18 @@ class Catalogue:
             finally:
                 c.close()
         return {"ok": True, "source": source}
+
+
+def _query_terms(q):
+    """Split a channel-name query into OR terms on '|'.
+
+    No '|' -> the query is returned unchanged as a single term (legacy
+    behaviour). With '|' -> trimmed, non-empty alternatives.
+    """
+    raw = str(q or "")
+    if "|" not in raw:
+        return [raw] if raw else []
+    return [t.strip() for t in raw.split("|") if t.strip()]
 
 
 def _like_escape(s):

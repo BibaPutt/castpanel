@@ -26,14 +26,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Cast
 import androidx.compose.material.icons.filled.LiveTv
+import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.Lightbulb
 import androidx.compose.material.icons.filled.SettingsRemote
-import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -55,24 +54,28 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import app.castpanel.ui.media.MediaApp
 import app.castpanel.ui.screens.HomeScreen
 import app.castpanel.ui.screens.AmbientPhotosScreen
 import app.castpanel.ui.screens.LiveTvScreen
-import app.castpanel.ui.screens.ReceiverSheetScreen
 import app.castpanel.ui.screens.SettingsScreen
-import app.castpanel.ui.screens.LedPanelScreen
 import app.castpanel.ui.screens.TvRemoteScreen
 import app.castpanel.ui.theme.CastPanelTheme
 import app.castpanel.ui.theme.rememberReducedMotion
 
-private enum class Tab(val label: String, val icon: ImageVector) {
+/**
+ * Bottom-bar destinations: Cast · Live TV · Movies & TV · Settings.
+ * Remote (opened from the floating button in Settings / Live TV) and Photos
+ * (opened from Settings → Ambient idle) are full screens reached from those
+ * entry points, so they stay out of the bar.
+ */
+private enum class Tab(val label: String, val icon: ImageVector, val inBar: Boolean = true) {
     Home("Cast", Icons.Filled.Cast),
     LiveTv("Live TV", Icons.Filled.LiveTv),
-    Remote("Remote", Icons.Filled.SettingsRemote),
-    Receivers("Receivers", Icons.Filled.Tv),
+    Media("Movies & TV", Icons.Filled.Movie),
     Settings("Settings", Icons.Filled.Settings),
-    Photos("Photos", Icons.Filled.PhotoLibrary),
-    LedPanel("LED Panel", Icons.Filled.Lightbulb),
+    Remote("Remote", Icons.Filled.SettingsRemote, inBar = false),
+    Photos("Photos", Icons.Filled.PhotoLibrary, inBar = false),
 }
 
 /**
@@ -114,83 +117,98 @@ fun CastPanelApp(
     val linkState by state.linkState.collectAsState()
     val controlTarget by state.controlTarget.collectAsState()
     val mediaAccess by state.mediaAccess.collectAsState()
-    val showMini = tab != Tab.Home && (
+    val showMini = tab != Tab.Home && tab != Tab.Media && tab != Tab.Photos && (
         nowPlaying.hasSession || controlTarget == ControlTarget.Pi ||
             linkState is LinkUiState.Playing
         )
 
     // Cap content width so wide (1280x800) windows stay a centered panel
-    // instead of stretching the phone layout edge to edge.
+    // instead of stretching the phone layout edge to edge. Movies & TV is
+    // full-bleed and carries its own WatchWave-style dock and back arrow.
     Box(
         modifier = modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.surface),
         contentAlignment = Alignment.Center,
     ) {
-        Column(
-            // widthIn must come before fillMaxSize or the fill fixes the
-            // width first and the cap never applies on wide windows.
-            modifier = Modifier
-                .widthIn(max = 640.dp)
-                .fillMaxSize()
-                .statusBarsPadding()
-                .imePadding(),
-        ) {
-            Box(modifier = Modifier.weight(1f)) {
-                Crossfade(
-                    targetState = tab,
-                    animationSpec = tween(durationMillis = if (reducedMotion) 0 else 180),
-                    label = "tabCrossfade",
-                ) { current ->
-                    when (current) {
-                        Tab.Home -> HomeScreen(
-                            state = state,
-                            onOpenReceivers = { tab = Tab.Receivers },
-                            onOpenSettings = { tab = Tab.Settings },
-                        )
-                        Tab.LiveTv -> LiveTvScreen(
-                            state = state,
-                            onOpenRemote = { tab = Tab.Remote },
-                        )
-                        Tab.Remote -> TvRemoteScreen(state = state)
-                        Tab.Receivers -> ReceiverSheetScreen(state = state)
-                        Tab.Settings -> SettingsScreen(state = state, onOpenPhotos = { tab = Tab.Photos }, onOpenLedPanel = { tab = Tab.LedPanel })
-                        Tab.Photos -> AmbientPhotosScreen(state = state, onBack = { tab = Tab.Settings })
-                        Tab.LedPanel -> LedPanelScreen(state = state, onBack = { tab = Tab.Settings })
+        if (tab == Tab.Media) {
+            MediaApp(
+                state = state,
+                onBack = { tab = Tab.Home },
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else {
+            Column(
+                // widthIn must come before fillMaxSize or the fill fixes the
+                // width first and the cap never applies on wide windows.
+                modifier = Modifier
+                    .widthIn(max = 640.dp)
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .imePadding(),
+            ) {
+                Box(modifier = Modifier.weight(1f)) {
+                    Crossfade(
+                        targetState = tab,
+                        animationSpec = tween(durationMillis = if (reducedMotion) 0 else 180),
+                        label = "tabCrossfade",
+                    ) { current ->
+                        when (current) {
+                            Tab.Home -> HomeScreen(
+                                state = state,
+                                onOpenReceivers = { tab = Tab.Settings },
+                                onOpenSettings = { tab = Tab.Settings },
+                            )
+                            Tab.LiveTv -> LiveTvScreen(
+                                state = state,
+                                onOpenRemote = { tab = Tab.Remote },
+                            )
+                            Tab.Remote -> TvRemoteScreen(
+                                state = state,
+                                onBack = { tab = Tab.Settings },
+                            )
+                            Tab.Settings -> SettingsScreen(
+                                state = state,
+                                onOpenPhotos = { tab = Tab.Photos },
+                                onOpenRemote = { tab = Tab.Remote },
+                            )
+                            Tab.Photos -> AmbientPhotosScreen(state = state, onBack = { tab = Tab.Settings })
+                            Tab.Media -> Unit // handled full-bleed above
+                        }
                     }
                 }
+                if (showMini) {
+                    MiniPlayerBar(
+                        artwork = artwork,
+                        title = when {
+                            controlTarget == ControlTarget.Pi ->
+                                watchStatus?.title?.ifBlank { "TV player" } ?: "TV player"
+                            linkState is LinkUiState.Playing ->
+                                (linkState as LinkUiState.Playing).title.ifBlank { "TV player" }
+                            else -> nowPlaying.title.ifBlank { "Now playing" }
+                        },
+                        subtitle = when {
+                            controlTarget == ControlTarget.Pi ->
+                                if (watchStatus == null) "Syncing with TV…"
+                                else if (watchStatus?.paused == false) "Playing on TV" else "Paused on TV"
+                            linkState is LinkUiState.Playing -> "Playing on TV"
+                            else -> nowPlaying.artist.ifBlank { nowPlaying.appLabel }
+                        },
+                        isPlaying = if (controlTarget == ControlTarget.Pi) {
+                            watchStatus?.paused == false
+                        } else nowPlaying.isPlaying,
+                        toggleEnabled = if (controlTarget == ControlTarget.Pi) {
+                            watchStatus != null
+                        } else nowPlaying.hasSession && mediaAccess,
+                        onOpen = { tab = Tab.Home },
+                        onToggle = {
+                            if (controlTarget == ControlTarget.Pi) state.watchTogglePlay()
+                            else state.transportToggle()
+                        },
+                    )
+                }
+                BottomBar(current = tab, onSelect = { tab = it })
             }
-            if (showMini) {
-                MiniPlayerBar(
-                    artwork = artwork,
-                    title = when {
-                        controlTarget == ControlTarget.Pi ->
-                            watchStatus?.title?.ifBlank { "TV player" } ?: "TV player"
-                        linkState is LinkUiState.Playing ->
-                            (linkState as LinkUiState.Playing).title.ifBlank { "TV player" }
-                        else -> nowPlaying.title.ifBlank { "Now playing" }
-                    },
-                    subtitle = when {
-                        controlTarget == ControlTarget.Pi ->
-                            if (watchStatus == null) "Syncing with TV…"
-                            else if (watchStatus?.paused == false) "Playing on TV" else "Paused on TV"
-                        linkState is LinkUiState.Playing -> "Playing on TV"
-                        else -> nowPlaying.artist.ifBlank { nowPlaying.appLabel }
-                    },
-                    isPlaying = if (controlTarget == ControlTarget.Pi) {
-                        watchStatus?.paused == false
-                    } else nowPlaying.isPlaying,
-                    toggleEnabled = if (controlTarget == ControlTarget.Pi) {
-                        watchStatus != null
-                    } else nowPlaying.hasSession && mediaAccess,
-                    onOpen = { tab = Tab.Home },
-                    onToggle = {
-                        if (controlTarget == ControlTarget.Pi) state.watchTogglePlay()
-                        else state.transportToggle()
-                    },
-                )
-            }
-            BottomBar(current = tab, onSelect = { tab = it })
         }
     }
 }
@@ -297,7 +315,7 @@ private fun BottomBar(current: Tab, onSelect: (Tab) -> Unit) {
             horizontalArrangement = Arrangement.SpaceEvenly,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Tab.entries.filter { it != Tab.Photos && it != Tab.LedPanel }.forEach { destination ->
+            Tab.entries.filter { it.inBar }.forEach { destination ->
                 val selected = destination == current
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
