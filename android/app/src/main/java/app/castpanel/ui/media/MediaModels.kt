@@ -116,3 +116,45 @@ data class ContinueItem(
 )
 
 data class GenreOption(val id: Int?, val name: String)
+
+/**
+ * One entry of the bundled "Sources & apps" catalog
+ * (`assets/media/sources_apps.json`): a streaming / anime / IPTV / media app
+ * or one of WatchWave's embed providers. Metadata only: entries link out to
+ * their own repo / download page; CastPanel bundles and installs nothing.
+ */
+data class SourceApp(
+    val id: String,
+    val name: String,
+    val description: String = "",
+    val icon: String = "",
+    val category: String = "",
+    val platform: String = "",
+    val repo: String = "",
+    val download: String = "",
+    val packageName: String = "",
+    /** "provider", "streaming", "anime", "iptv", "media" or "other". */
+    val group: String = "other",
+    /** "orion", "research" or "watchwave". */
+    val origin: String = "orion",
+    val stars: Int = 0,
+    val stack: String = "",
+    val license: String = "",
+    /** Provider content kinds ("movie", "tv"). Empty for non-providers. */
+    val kinds: List<String> = emptyList(),
+    /** Provider embed URL templates keyed by kind ("movie", "tv"). */
+    val templates: Map<String, String> = emptyMap(),
+) {
+    val isProvider: Boolean get() = group == "provider"
+    val hasRepo: Boolean get() = repo.startsWith("http://") || repo.startsWith("https://")
+    val hasDownload: Boolean get() = download.startsWith("http://") || download.startsWith("https://")
+    val hasLinks: Boolean get() = hasRepo || hasDownload
+
+    /** First usable external link: repo, else download, else null. */
+    val primaryUrl: String?
+        get() = when {
+            hasRepo -> repo
+            hasDownload -> download
+            else -> null
+        }
+}

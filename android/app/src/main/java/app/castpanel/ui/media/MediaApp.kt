@@ -60,10 +60,13 @@ enum class MediaDock(val label: String, val icon: ImageVector) {
     Anime("Anime", Icons.Filled.AutoAwesome),
 }
 
-/** Sub-screens stacked on top of the dock root (Detail / Search). */
+/** Sub-screens stacked on top of the dock root (Detail / Search / Apps). */
 sealed interface MediaOverlay {
     data class Detail(val title: MediaTitle) : MediaOverlay
     data object Search : MediaOverlay
+
+    /** Bundled "Apps & sources" catalog: every app + embed provider, searchable offline. */
+    data object Apps : MediaOverlay
 }
 
 enum class PlayMode(val label: String) {
@@ -171,6 +174,10 @@ fun MediaApp(
         overlays = overlays + MediaOverlay.Search
     }
 
+    fun openApps() {
+        if (overlay !is MediaOverlay.Apps) overlays = overlays + MediaOverlay.Apps
+    }
+
     fun goBack() {
         when {
             overlays.isNotEmpty() -> {
@@ -208,6 +215,7 @@ fun MediaApp(
                     onSearch = { openSearch() },
                     onRefresh = if (overlay == null && dock == MediaDock.Home) ({ repo.refresh(true) }) else null,
                     refreshing = loading,
+                    onApps = if (overlay is MediaOverlay.Apps) null else ({ openApps() }),
                 )
             }
 
@@ -225,6 +233,8 @@ fun MediaApp(
                         repo = repo,
                         onOpenDetail = { overlays = overlays + MediaOverlay.Detail(it) },
                     )
+
+                    MediaOverlay.Apps -> MediaAppsScreen(repo = repo)
 
                     null -> when (dock) {
                         MediaDock.Home -> MediaHomeScreen(
@@ -299,6 +309,7 @@ private fun MediaTopBar(
     onSearch: () -> Unit,
     onRefresh: (() -> Unit)?,
     refreshing: Boolean,
+    onApps: (() -> Unit)? = null,
 ) {
     Row(
         modifier = Modifier
@@ -352,6 +363,14 @@ private fun MediaTopBar(
                     onClick = onRefresh,
                 )
             }
+        }
+        if (onApps != null) {
+            WwIconButton(
+                icon = Icons.Filled.Apps,
+                contentDescription = "Apps and sources",
+                background = Color.Transparent,
+                onClick = onApps,
+            )
         }
         WwIconButton(
             icon = Icons.Filled.Search,

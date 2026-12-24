@@ -9,6 +9,7 @@ import app.castpanel.ui.media.MediaFilters
 import app.castpanel.ui.media.MediaKind
 import app.castpanel.ui.media.MediaShelf
 import app.castpanel.ui.media.MediaTitle
+import app.castpanel.ui.media.SourceApp
 import app.castpanel.ui.media.StreamSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -91,6 +92,10 @@ class MediaRepository(context: Context, private val scope: CoroutineScope) {
     private var refreshJob: Job? = null
     @Volatile
     private var seedCache: MediaShelf? = null
+
+    private val appsLock = Any()
+    @Volatile
+    private var appsCache: List<SourceApp>? = null
 
     private val historyLock = Any()
     private var history: List<HistoryRecord> = emptyList()
@@ -606,6 +611,35 @@ class MediaRepository(context: Context, private val scope: CoroutineScope) {
 
     fun sources(title: MediaTitle, season: Int?, episode: Int?): List<StreamSource> =
         SourceTemplates.forTitle(title, season, episode)
+
+    // -----------------------------------------------------------------------
+    // Sources & apps catalog (bundled, offline)
+    // -----------------------------------------------------------------------
+
+    /**
+     * The bundled "Sources & apps" catalog (Orion-Data apps + researched
+     * open-source list + WatchWave providers), read from assets once and kept
+     * in memory. No network. Blocking; call from IO.
+     */
+    fun appsBlocking(): List<SourceApp> {
+        appsCache?.let { return it }
+        synchronized(appsLock) {
+            appsCache?.let { return it }
+            val json = runCatching {
+                appContext.assets.open(SourcesCatalog.ASSET_PATH).bufferedReader(Charsets.UTF_8).use { it.readText() }
+            }.getOrNull()
+            val parsed = SourcesCatalog.parse(json)
+            // Cache even an empty result so a missing asset is not re-read on every keystroke.
+            appsCache = parsed
+            return parsed
+        }
+    }
+
+    suspend fun apps(): List<SourceApp> = withContext(Dispatchers.IO) { appsBlocking() }
+
+    /** Search the bundled catalog in memory by free-text query + group filter. */
+    suspend fun searchApps(query: String, group: String = SourcesCatalog.GROUP_ALL): List<SourceApp> =
+        withContext(Dispatchers.IO) { SourcesCatalog.search(appsBlocking(), query, group) }
 
     // -----------------------------------------------------------------------
     // Watch history / continue watching
