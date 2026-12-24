@@ -3446,7 +3446,7 @@ def _display_connected():
 def start_link_player(url, audio_url, title, vcodec="", skip_segments=None,
                       rung="", bitrate_bps=0, start_pos=0.0, reresolve=False,
                       fast=False, thumb="", is_live=False, referrer="",
-                      user_agent=""):
+                      user_agent="", extra_headers=None):
     """Lane AF-2 via the ONE mpv (WH021): per-file hwdec/cache, loadfile
     replace, ack `playing` only after a real time-pos (WH015 section 3
     honesty). Returns (ok, err)."""
@@ -3549,6 +3549,18 @@ def start_link_player(url, audio_url, title, vcodec="", skip_segments=None,
                 hdr_fields.append("Referer: " + str(referrer))
             if user_agent:
                 hdr_fields.append("User-Agent: " + str(user_agent))
+            # Extra headers from the phone (e.g. the VidRift embed-host gate
+            # wants Origin + Sec-Fetch-* + client hints on Orion manifests).
+            # Referer/User-Agent come from the dedicated fields above.
+            if isinstance(extra_headers, dict):
+                for hk, hv in list(extra_headers.items())[:24]:
+                    hk = str(hk).strip()
+                    hv = str(hv).replace("\r", "").replace("\n", "").strip()
+                    if not hk or not hv or any(c in hk for c in " :"):
+                        continue
+                    if hk.lower() in ("referer", "user-agent"):
+                        continue
+                    hdr_fields.append("%s: %s" % (hk, hv))
             _mpv_cmd("set_property", "http-header-fields", hdr_fields)
             ok_link = mpv_loadfile(url)
             # NOTE: separate audio is audio-added only AFTER time-pos
@@ -8921,6 +8933,9 @@ class Handler(BaseHTTPRequestHandler):
                     # User-Agent) for CDNs that need them on the media URL.
                     req_referer = str(media.get("referer") or "").strip()
                     req_user_agent = str(media.get("userAgent") or "").strip()
+                    req_headers = media.get("headers")
+                    if not isinstance(req_headers, dict):
+                        req_headers = {}
                     send = self._send_json
                     gen0 = STATE.session_gen
 
@@ -8970,7 +8985,8 @@ class Handler(BaseHTTPRequestHandler):
                                 skip_segments, rung=rung,
                                 bitrate_bps=bitrate_bps, start_pos=resume_pos,
                                 reresolve=reresolve, is_live=is_live,
-                                referrer=referrer, user_agent=req_user_agent)
+                                referrer=referrer, user_agent=req_user_agent,
+                                extra_headers=req_headers)
                             if ok and page_source:
                                 with CAST_LOCK:
                                     if STATE.session_gen == pre + 1:

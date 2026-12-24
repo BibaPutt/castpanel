@@ -876,6 +876,9 @@ private fun TvPlayer(
             displayTitle,
             referer = header("Referer"),
             userAgent = header("User-Agent"),
+            headers = request.source.headers.filterKeys {
+                !it.equals("Referer", ignoreCase = true) && !it.equals("User-Agent", ignoreCase = true)
+            },
         )
         armed = true
     }

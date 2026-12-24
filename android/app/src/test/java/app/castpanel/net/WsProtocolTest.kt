@@ -74,6 +74,35 @@ class WsProtocolTest {
     }
 
     @Test
+    fun `sessionStartLink carries extra playback headers without duplicating referer or userAgent`() {
+        val bare = WsProtocol.sessionStartLink("http://x/v.mp4", null, "T", "h264", "aac")
+        assertFalse(bare.getJSONObject("media").has("headers"))
+
+        val full = WsProtocol.sessionStartLink(
+            "http://x/v.mp4", null, "T", "h264", "aac",
+            referer = "https://embed.vidrift.net/",
+            userAgent = "UA",
+            headers = linkedMapOf(
+                "Referer" to "https://embed.vidrift.net/",
+                "User-Agent" to "UA",
+                "Origin" to "https://embed.vidrift.net",
+                "sec-fetch-site" to "same-origin",
+                "sec-fetch-dest" to "empty",
+            ),
+        )
+        val m = full.getJSONObject("media")
+        assertEquals("https://embed.vidrift.net/", m.getString("referer"))
+        assertEquals("UA", m.getString("userAgent"))
+        val h = m.getJSONObject("headers")
+        assertEquals(3, h.length())
+        assertFalse(h.has("Referer"))
+        assertFalse(h.has("User-Agent"))
+        assertEquals("https://embed.vidrift.net", h.getString("Origin"))
+        assertEquals("same-origin", h.getString("sec-fetch-site"))
+        assertEquals("empty", h.getString("sec-fetch-dest"))
+    }
+
+    @Test
     fun `hello carries type and token`() {
         val obj = WsProtocol.hello("tok123")
         assertEquals("hello", obj.getString("type"))

@@ -829,7 +829,7 @@ fun WatchWaveBrowser(
         val season = if (ref.isTv) ref.season else null
         val episode = if (ref.isTv) ref.episode else null
         val (f, h) = coroutineScope {
-            val a = async { BackgroundSources.resolveFlickola(ref.type, ref.id, season, episode) }
+            val a = async { BackgroundSources.resolveFlickola(ctx, ref.type, ref.id, season, episode) }
             val b = async { BackgroundSources.resolveHarbour(ref.type, ref.id, season, episode) }
             a.await() to b.await()
         }
@@ -1251,7 +1251,7 @@ private fun CastSheet(
     onRescan: () -> Unit,
     onPlayDetected: (DetectedStream) -> Unit,
     onPlayFile: (StreamRipSource.File) -> Unit,
-    onPlayFlickola: (BackgroundSources.FlickolaResult) -> Unit,
+    onPlayFlickola: (BackgroundSources.FlickolaStream) -> Unit,
     onPlayHarbour: (BackgroundSources.HarbourStream) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -1410,7 +1410,7 @@ private fun CastSheet(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            text = "BACKGROUND SOURCES",
+                            text = "FLICKOLA · WATCHWAVE PLAYER SERVERS",
                             color = WwMuted,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
@@ -1434,12 +1434,16 @@ private fun CastSheet(
 
                         else -> {
                             if (f != null) {
-                                if (f.url.isNotBlank()) {
-                                    CastRow(
-                                        name = "Flickola",
-                                        subtitle = listOf("VidRift HLS", hostOf(f.url)).filter { it.isNotBlank() }.joinToString(" · "),
-                                        onTv = { onPlayFlickola(f) },
-                                    )
+                                if (f.streams.isNotEmpty()) {
+                                    f.streams.forEach { s ->
+                                        CastRow(
+                                            name = s.name,
+                                            subtitle = listOf("Flickola", s.kind, s.quality, hostOf(s.url))
+                                                .filter { it.isNotBlank() }
+                                                .joinToString(" · "),
+                                            onTv = { onPlayFlickola(s) },
+                                        )
+                                    }
                                 } else {
                                     BgNote(f.error ?: "Flickola has no video link for this title right now.")
                                 }
@@ -1554,19 +1558,18 @@ fun fileToSource(f: StreamRipSource.File): StreamSource = StreamSource(
 )
 
 /**
- * Flickola HLS from the VidRift embed. The CDN 404s headerless requests and
- * 403s non-browser UAs, so the TV must send the embed Referer + a browser UA.
+ * One Flickola / WatchWave player server (Orion, Titan, Atlas, Lyra, BigBang…).
+ * The embed host 403s requests without the browser fetch headers, so the TV
+ * must send the stream's own header set (embed Referer/Origin/Sec-Fetch for
+ * embed-origin URLs; embed Referer + browser UA for third-party CDNs).
  */
-fun flickolaToSource(f: BackgroundSources.FlickolaResult): StreamSource = StreamSource(
-    id = "flickola:${f.url.hashCode()}",
-    name = "Flickola · VidRift HLS",
-    subtitle = hostOf(f.url),
-    embedUrl = f.url,
-    directUrl = f.url,
-    headers = linkedMapOf(
-        "Referer" to BackgroundSources.EMBED_REFERER,
-        "User-Agent" to BackgroundSources.UA,
-    ),
+fun flickolaToSource(s: BackgroundSources.FlickolaStream): StreamSource = StreamSource(
+    id = "flickola:${s.url.hashCode()}",
+    name = "Flickola · ${s.name}",
+    subtitle = listOf(s.kind, s.quality, hostOf(s.url)).filter { it.isNotBlank() }.joinToString(" · "),
+    embedUrl = s.url,
+    directUrl = s.url,
+    headers = LinkedHashMap(s.headers),
 )
 
 /** Harbour direct link from Torrentio (only direct http(s) links reach the TV). */

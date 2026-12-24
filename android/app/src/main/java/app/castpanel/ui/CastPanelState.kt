@@ -1337,6 +1337,7 @@ class CastPanelState(context: Context) {
         isLive: Boolean = false,
         referer: String = "",
         userAgent: String = "",
+        headers: Map<String, String> = emptyMap(),
     ) {
         linkAckJob?.cancel()
         _linkQuality.value = ""
@@ -1352,7 +1353,7 @@ class CastPanelState(context: Context) {
         control.sendJson(
             WsProtocol.sessionStartLink(
                 url, null, title, "", "", isLive = isLive,
-                referer = referer, userAgent = userAgent,
+                referer = referer, userAgent = userAgent, headers = headers,
             ),
         )
         linkAckJob = scope.launch {

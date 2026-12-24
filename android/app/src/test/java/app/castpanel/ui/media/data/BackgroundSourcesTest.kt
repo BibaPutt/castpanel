@@ -56,6 +56,141 @@ class BackgroundSourcesTest {
         assertNull(BackgroundSources.parseVidriftMeta("""var embedMeta = {broken json;"""))
     }
 
+    @Test
+    fun parseMetaReadsOrionTokenOffAndFlags() {
+        val html = """<script>var embedMeta = {"nx":0,"off":["vela"],"bigbangUrl":"https://maple6.darkbright6.top/p/x/index.m3u8?cdn=s4","bigbangFallback":"https://maple6.darkbright6.top/p/x/index.m3u8?cdn=pl","lang":"en","playbackToken":"tok.abc","parent":"watchwave.pro","evionUrl":"","vexonUrl":"","selfhostUrl":null,"orionStreams":[{"index":0,"url":"/api/orion/abc/master.m3u8","proxyUrl":"","type":"hls","provider":"Orion","name":"Orion \u00b7 Hindi","rungs":[{"width":1146,"height":480}]}]};</script>"""
+        val meta = BackgroundSources.parseVidriftMeta(html)
+        assertNotNull(meta)
+        meta!!
+        assertEquals("tok.abc", meta.playbackToken)
+        assertEquals("watchwave.pro", meta.parent)
+        assertEquals(listOf("vela"), meta.off)
+        assertTrue(!meta.nx)
+        assertEquals(1, meta.orionStreams.size)
+        assertEquals("/api/orion/abc/master.m3u8", meta.orionStreams[0].url)
+        assertEquals("Orion \u00b7 Hindi", meta.orionStreams[0].name)
+        assertEquals(listOf(480), meta.orionStreams[0].heights)
+    }
+
+    @Test
+    fun providersFollowSiteOrderMinusOffAndOptionalOnes() {
+        val base = BackgroundSources.VidriftMeta("", "", "en", playbackToken = "t", off = listOf("vela"))
+        assertEquals(
+            listOf("orion", "titan", "atlas", "lyra", "iarch", "bigbang"),
+            BackgroundSources.providersFor(base),
+        )
+        val full = base.copy(
+            nx = true,
+            evionUrl = "https://e/x.m3u8",
+            vexonUrl = "",
+            selfhostUrl = "https://s/x.mp4",
+        )
+        assertEquals(
+            listOf("orion", "titan", "atlas", "lyra", "iarch", "polaris", "bigbang", "evion", "selfhost"),
+            BackgroundSources.providersFor(full),
+        )
+        assertEquals(
+            listOf("titan", "atlas", "lyra", "iarch", "bigbang"),
+            BackgroundSources.providersFor(base, skip = setOf("orion")),
+        )
+    }
+
+    @Test
+    fun parseSourceReplyKeepsStreamsAndTopLevelResolution() {
+        val titan = """{"success":true,"provider":"titan","fellBack":false,"maxRes":720,"streams":[{"index":0,"url":"https://img1.hscow.com/hls/a/720/index.m3u8","proxyUrl":"","type":"hls","provider":"Titan","name":"Multi-audio"},{"index":1,"url":"https://img1.hscow.com/hls/b/720/index.m3u8","type":"hls","provider":"Titan","name":"Tamil"}]}"""
+        val out = BackgroundSources.parseVidriftSource(titan)
+        assertEquals(2, out.size)
+        assertEquals(listOf(720), out[0].heights)
+        assertEquals("Multi-audio", out[0].name)
+        assertEquals("Tamil", out[1].name)
+        assertTrue(BackgroundSources.parseVidriftSource("""{"success":false}""").isEmpty())
+        assertTrue(BackgroundSources.parseVidriftSource("oh no").isEmpty())
+    }
+
+    @Test
+    fun buildStreamsListsOrionThenProvidersThenBigBangFallback() {
+        val meta = BackgroundSources.VidriftMeta(
+            primaryUrl = "https://maple6.darkbright6.top/p/x/index.m3u8?cdn=s4",
+            fallbackUrl = "https://maple6.darkbright6.top/p/x/index.m3u8?cdn=pl",
+            lang = "en",
+            off = listOf("vela"),
+            orionStreams = listOf(
+                BackgroundSources.VidriftStream(0, "/api/orion/abc/master.m3u8", "", "hls", "Orion", "Orion \u00b7 Hindi", "", listOf(480)),
+            ),
+        )
+        val api = mapOf(
+            "titan" to listOf(
+                BackgroundSources.VidriftStream(0, "https://img1.hscow.com/hls/a/720/index.m3u8", "", "hls", "Titan", "Multi-audio", "", listOf(720)),
+            ),
+            "atlas" to listOf(
+                BackgroundSources.VidriftStream(0, "https://img1.hscow.com/hls/c/720/index.m3u8", "", "hls", "Atlas", "", "", listOf(720)),
+                BackgroundSources.VidriftStream(1, "", "https://e1.saltmeadow.link/proxy?u=1", "hls", "Atlas", "", "", listOf(720)),
+            ),
+        )
+        val streams = BackgroundSources.buildFlickolaStreams(meta, api)
+        assertEquals(
+            listOf("Orion \u00b7 Hindi", "Titan \u00b7 Multi-audio", "Atlas", "Atlas", "BigBang 1", "BigBang 2"),
+            streams.map { it.name },
+        )
+        // Embed-origin stream: absolute URL + the browser gate headers.
+        assertEquals("https://embed.vidrift.net/api/orion/abc/master.m3u8", streams[0].url)
+        assertEquals("480p", streams[0].quality)
+        assertEquals("https://embed.vidrift.net/", streams[0].headers["Referer"])
+        assertEquals("same-origin", streams[0].headers["sec-fetch-site"])
+        // Third-party CDN: no fetch-metadata headers.
+        assertEquals("https://img1.hscow.com/hls/a/720/index.m3u8", streams[1].url)
+        assertEquals("720p", streams[1].quality)
+        assertNull(streams[1].headers["sec-fetch-site"])
+        assertEquals("https://embed.vidrift.net/", streams[1].headers["Referer"])
+        // Empty url + proxyUrl: the proxy link is used.
+        assertEquals("https://e1.saltmeadow.link/proxy?u=1", streams[3].url)
+        assertEquals("BigBang 1", streams[4].name)
+        assertEquals("BigBang 2", streams[5].name)
+        assertEquals("HLS", streams[4].kind)
+    }
+
+    @Test
+    fun buildStreamsPrefersApiBigBangAndDropsDuplicates() {
+        val meta = BackgroundSources.VidriftMeta(
+            primaryUrl = "https://maple6.darkbright6.top/p/x/index.m3u8?cdn=s4",
+            fallbackUrl = "",
+            lang = "en",
+        )
+        val api = mapOf(
+            "bigbang" to listOf(
+                BackgroundSources.VidriftStream(0, "https://maple6.darkbright6.top/p/x/index.m3u8?cdn=s4", "", "hls", "bigbang", "", "BigBang 1", emptyList()),
+                BackgroundSources.VidriftStream(1, "https://maple6.darkbright6.top/p/x/index.m3u8?cdn=s4", "", "hls", "bigbang", "", "BigBang 1 dup", emptyList()),
+            ),
+        )
+        val streams = BackgroundSources.buildFlickolaStreams(meta, api)
+        assertEquals(listOf("BigBang 1"), streams.map { it.name })
+        assertEquals("BigBang", streams[0].provider)
+    }
+
+    @Test
+    fun webFetchParseResultsMapsRepliesToProvidersInOrder() {
+        val raw = org.json.JSONArray(
+            listOf(
+                "",
+                """OK:{"success":true,"provider":"titan","maxRes":720,"streams":[{"url":"https://img1.hscow.com/hls/a/720/index.m3u8","type":"hls","provider":"Titan","name":"Multi-audio"}]}""",
+                "HTTP502:error code: 502",
+                """FAIL:{"success":false,"streams":[]}""",
+            ),
+        ).toString()
+        val out = VidriftWebFetch.parseResults(raw, listOf("vela", "titan", "atlas", "lyra"))
+        assertEquals(setOf("titan"), out.keys)
+        assertEquals("Multi-audio", out["titan"]!![0].name)
+        assertEquals(listOf(720), out["titan"]!![0].heights)
+        assertTrue(VidriftWebFetch.parseResults("not json", listOf("titan")).isEmpty())
+
+        val js = VidriftWebFetch.buildScript("movie/27205", "tok.en", "watchwave.pro", """["titan","atlas"]""")
+        assertTrue(js.contains("\"/api/source/movie/27205\""))
+        assertTrue(js.contains("encodeURIComponent(p)+'&parent='"))
+        assertTrue(js.contains("nofallback=1"))
+        assertTrue(js.contains("CPProbe.onResults"))
+        assertTrue(js.contains("""["titan","atlas"]"""))
+    }
+
     // ------------------------------------------------------------- Harbour
 
     @Test

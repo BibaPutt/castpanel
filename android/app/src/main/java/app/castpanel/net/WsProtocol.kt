@@ -74,6 +74,7 @@ internal object WsProtocol {
         isLive: Boolean = false,
         referer: String = "",
         userAgent: String = "",
+        headers: Map<String, String> = emptyMap(),
     ): JSONObject {
         val media = JSONObject()
             .put("url", url)
@@ -89,6 +90,16 @@ internal object WsProtocol {
         // HTTP headers the CDN needs (e.g. Flickola/VidRift HLS: Referer + browser UA).
         if (referer.isNotBlank()) media.put("referer", referer)
         if (userAgent.isNotBlank()) media.put("userAgent", userAgent)
+        // Extra headers beyond Referer/User-Agent (e.g. the VidRift embed-host
+        // gate needs Origin + Sec-Fetch-* + client hints on Orion manifests).
+        val extra = JSONObject()
+        headers.forEach { (k, v) ->
+            if (k.isNotBlank() && v.isNotBlank() &&
+                !k.equals("Referer", ignoreCase = true) &&
+                !k.equals("User-Agent", ignoreCase = true)
+            ) extra.put(k, v)
+        }
+        if (extra.length() > 0) media.put("headers", extra)
         if (skipSegments.isNotEmpty()) {
             val arr = org.json.JSONArray()
             skipSegments.forEach { (s, e) ->
