@@ -5,6 +5,8 @@ package app.castpanel.ui.media
 import android.annotation.SuppressLint
 import android.graphics.Color as AndroidColor
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
@@ -168,6 +170,7 @@ fun PlaybackHost(
     onClose: () -> Unit,
     onPlayNext: (PlayEpisode) -> Unit,
     onSendToTv: () -> Unit = {},
+    onSourceFailed: () -> Unit = {},
 ) {
     val next = rememberNextEpisode(request.title, request.season, request.episode, repo)
     val nextRef = next
@@ -182,6 +185,7 @@ fun PlaybackHost(
                 next = next,
                 onNext = onNext,
                 onClose = onClose,
+                onSourceFailed = onSourceFailed,
             )
 
             request.source.isDirect -> PhonePlayer(
@@ -190,6 +194,7 @@ fun PlaybackHost(
                 next = next,
                 onNext = onNext,
                 onClose = onClose,
+                onSourceFailed = onSourceFailed,
             )
 
             else -> PhoneEmbedPlayer(
@@ -197,9 +202,17 @@ fun PlaybackHost(
                 repo = repo,
                 onClose = onClose,
                 onSendToTv = onSendToTv,
+                onSourceFailed = onSourceFailed,
             )
         }
     }
+}
+
+/** "Auto 2 of 7 · provider 720p" label for auto-mode playback; empty for manual picks. */
+private fun autoLabel(request: PlayRequest): String {
+    if (!request.auto) return ""
+    val total = request.autoTotal.coerceAtLeast(request.autoIndex + 1)
+    return "Auto ${request.autoIndex + 1} of $total · ${request.source.name}"
 }
 
 // ------------------------------------------------------------ phone: embed
@@ -216,6 +229,7 @@ private fun PhoneEmbedPlayer(
     repo: MediaRepository,
     onClose: () -> Unit,
     onSendToTv: () -> Unit,
+    onSourceFailed: () -> Unit = {},
 ) {
     val ctx = LocalContext.current
     val title = request.title
@@ -236,7 +250,19 @@ private fun PhoneEmbedPlayer(
             settings.loadWithOverviewMode = true
             settings.useWideViewPort = true
             webChromeClient = WebChromeClient()
-            webViewClient = WebViewClient()
+            webViewClient = object : WebViewClient() {
+                override fun onReceivedError(
+                    view: WebView?,
+                    req: WebResourceRequest?,
+                    error: WebResourceError?,
+                ) {
+                    // Auto mode: a dead embed page (main frame failed to load)
+                    // moves straight to the next source.
+                    if (req?.isForMainFrame == true && request.auto && request.candidates.isNotEmpty()) {
+                        onSourceFailed()
+                    }
+                }
+            }
         }
     }
     DisposableEffect(webView) {
@@ -285,7 +311,8 @@ private fun PhoneEmbedPlayer(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    val sub = listOf(ep, request.source.name).filter { it.isNotBlank() }.joinToString(" · ")
+                    val sub = listOf(ep, autoLabel(request).ifBlank { request.source.name })
+                        .filter { it.isNotBlank() }.joinToString(" · ")
                     if (sub.isNotBlank()) {
                         Text(
                             text = sub,
@@ -371,6 +398,7 @@ private fun PhonePlayer(
     next: PlayEpisode?,
     onNext: (() -> Unit)?,
     onClose: () -> Unit,
+    onSourceFailed: () -> Unit = {},
 ) {
     val ctx = LocalContext.current
     val title = request.title
@@ -382,12 +410,18 @@ private fun PhonePlayer(
         onDispose { view.keepScreenOn = false }
     }
 
-    val player = remember {
+    val player = remember(request.requestId) {
         val client = OkHttpClient.Builder()
             .connectTimeout(20, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .build()
-        val dataSourceFactory = DefaultDataSource.Factory(ctx, OkHttpDataSource.Factory(client))
+        // Browser UA by default (most hosts reject the OkHttp UA), plus the
+        // per-source headers the provider asked for (Referer / Origin / UA).
+        val headers = LinkedHashMap<String, String>()
+        headers["User-Agent"] = app.castpanel.ui.media.data.PlavioSource.BROWSER_UA
+        headers.putAll(request.source.headers)
+        val httpFactory = OkHttpDataSource.Factory(client).setDefaultRequestProperties(headers)
+        val dataSourceFactory = DefaultDataSource.Factory(ctx, httpFactory)
         ExoPlayer.Builder(ctx)
             .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
             .build()
@@ -442,7 +476,12 @@ private fun PhonePlayer(
             override fun onPlayerError(error: PlaybackException) {
                 buffering = false
                 isPlaying = false
-                errorText = "Could not play this stream (${error.errorCodeName}). Try another source."
+                if (request.auto && request.candidates.isNotEmpty()) {
+                    // Auto mode: move to the next source in the list.
+                    onSourceFailed()
+                } else {
+                    errorText = "Could not play this stream (${error.errorCodeName}). Try another source."
+                }
             }
 
             override fun onTracksChanged(tracks: Tracks) {
@@ -538,7 +577,10 @@ private fun PhonePlayer(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                val ep = episodeLabel(title, request.season, request.episode, request.episodeTitle)
+                val ep = listOf(
+                    episodeLabel(title, request.season, request.episode, request.episodeTitle),
+                    autoLabel(request),
+                ).filter { it.isNotBlank() }.joinToString(" · ")
                 if (ep.isNotBlank()) {
                     Text(
                         text = ep,
@@ -786,6 +828,7 @@ private fun TvPlayer(
     next: PlayEpisode?,
     onNext: (() -> Unit)?,
     onClose: () -> Unit,
+    onSourceFailed: () -> Unit = {},
 ) {
     val title = request.title
     val ep = episodeLabel(title, request.season, request.episode, request.episodeTitle)
@@ -802,14 +845,28 @@ private fun TvPlayer(
     var dragPos by remember { mutableStateOf<Float?>(null) }
     var volume by remember { mutableStateOf(100) }
     var trackSheet by remember { mutableStateOf(TrackSheet.None) }
+    // True once this request's link has been sent, so a stale failure from
+    // the previous source cannot trigger another auto-advance.
+    var armed by remember { mutableStateOf(false) }
 
     // Send to the Pi (and again on Retry). A new session.start supersedes
     // the previous one on the receiver, so no sessionStop is needed here.
     LaunchedEffect(request.requestId, retryTick) {
+        armed = false
         if (retryTick == 0) {
             repo.recordPlay(title, request.season, request.episode, request.episodeTitle, resumeSec, 0.0, "tv")
         }
         state.playOnTvDirect(request.source.url, displayTitle)
+        armed = true
+    }
+
+    // Auto mode: the Pi reported this source could not play — try the next one.
+    LaunchedEffect(linkState, armed) {
+        if (armed && connected && linkState is LinkUiState.Failed &&
+            request.auto && request.candidates.isNotEmpty()
+        ) {
+            onSourceFailed()
+        }
     }
 
     BackHandler { onClose() }
@@ -882,7 +939,7 @@ private fun TvPlayer(
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        text = "On TV · ${request.source.name}",
+                        text = "On TV · " + autoLabel(request).ifBlank { request.source.name },
                         color = WwMuted,
                         fontSize = 11.sp,
                         maxLines = 1,

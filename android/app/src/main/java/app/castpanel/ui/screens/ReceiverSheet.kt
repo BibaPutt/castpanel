@@ -286,7 +286,7 @@ fun ReceiverSheetScreen(
                         onClick = state::cleanPiMemory,
                     )
                     SquirclePill(
-                        text = if (systemBusy == "reboot") "Rebooting…" else "Reboot TV",
+                        text = if (systemBusy == "reboot") "Rebooting Pi…" else "Reboot Pi",
                         style = PillStyle.Secondary,
                         modifier = Modifier.weight(1f),
                         enabled = controlStatus == ControlStatus.Connected && systemBusy == null,
@@ -295,7 +295,7 @@ fun ReceiverSheetScreen(
                 }
                 Spacer(Modifier.height(10.dp))
                 SquirclePill(
-                    text = if (systemBusy == "power_off") "Shutting down…" else "Power off TV",
+                    text = if (systemBusy == "power_off") "Shutting down Pi…" else "Power off Pi",
                     style = PillStyle.Secondary,
                     modifier = Modifier.fillMaxWidth(),
                     enabled = controlStatus == ControlStatus.Connected && systemBusy == null,
@@ -304,7 +304,7 @@ fun ReceiverSheetScreen(
                 Spacer(Modifier.height(8.dp))
                 Text(
                     text = "Clean memory frees only unused cache; playback stays on. " +
-                        "Reboot stops the TV for about a minute. " +
+                        "Reboot restarts the Pi (TV playback stops for about a minute). " +
                         "Power off shuts the Pi down safely — switch off its power after it stops.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -322,7 +322,7 @@ fun ReceiverSheetScreen(
         if (confirmReboot) {
             AlertDialog(
                 onDismissRequest = { confirmReboot = false },
-                title = { Text("Reboot TV?") },
+                title = { Text("Reboot Pi?") },
                 text = {
                     Text("The Pi will restart. TV playback stops and the phone reconnects when it is back.")
                 },
@@ -340,7 +340,7 @@ fun ReceiverSheetScreen(
         if (confirmPowerOff) {
             AlertDialog(
                 onDismissRequest = { confirmPowerOff = false },
-                title = { Text("Power off TV?") },
+                title = { Text("Power off Pi?") },
                 text = {
                     Text("The Pi will shut down safely. After it stops, you can switch off the power.")
                 },

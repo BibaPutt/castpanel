@@ -32,6 +32,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -60,13 +61,10 @@ enum class MediaDock(val label: String, val icon: ImageVector) {
     Anime("Anime", Icons.Filled.AutoAwesome),
 }
 
-/** Sub-screens stacked on top of the dock root (Detail / Search / Apps). */
+/** Sub-screens stacked on top of the dock root (Detail / Search). */
 sealed interface MediaOverlay {
     data class Detail(val title: MediaTitle) : MediaOverlay
     data object Search : MediaOverlay
-
-    /** Bundled "Apps & sources" catalog: every app + embed provider, searchable offline. */
-    data object Apps : MediaOverlay
 }
 
 enum class PlayMode(val label: String) {
@@ -77,7 +75,11 @@ enum class PlayMode(val label: String) {
 /** Next episode for the "Next episode" button in both players. */
 data class PlayEpisode(val season: Int, val episode: Int, val name: String)
 
-/** One active playback. [requestId] changes on every new play/next so players restart cleanly. */
+/**
+ * One active playback. [requestId] changes on every new play/next/auto-retry
+ * so players restart cleanly. When [auto] is true, [candidates] holds the
+ * remaining sources to try in order whenever [source] fails.
+ */
 data class PlayRequest(
     val title: MediaTitle,
     val source: StreamSource,
@@ -86,6 +88,12 @@ data class PlayRequest(
     val episodeTitle: String? = null,
     val mode: PlayMode = PlayMode.Phone,
     val requestId: Long = 0L,
+    val auto: Boolean = false,
+    /** Remaining sources to try in Auto mode when [source] fails. */
+    val candidates: List<StreamSource> = emptyList(),
+    /** 0-based position of [source] in the Auto list + the Auto list size. */
+    val autoIndex: Int = 0,
+    val autoTotal: Int = 0,
 )
 
 /** Title + episode waiting for the user to pick a source in the source sheet. */
@@ -143,7 +151,7 @@ fun MediaApp(
         picker = SourcePickerRequest(title, s, e, episodeTitle, mode)
     }
 
-    fun startPlayback(req: SourcePickerRequest, source: StreamSource) {
+    fun startPlayback(req: SourcePickerRequest, source: StreamSource, all: List<StreamSource>, auto: Boolean) {
         requestSeq += 1
         playback = PlayRequest(
             title = req.title,
@@ -153,29 +161,49 @@ fun MediaApp(
             episodeTitle = req.episodeTitle,
             mode = req.mode,
             requestId = requestSeq,
+            auto = auto,
+            candidates = if (auto) all.filter { it.url != source.url } else emptyList(),
+            autoIndex = 0,
+            autoTotal = if (auto) all.size else 0,
+        )
+    }
+
+    /** Auto mode: the current source failed, move to the next candidate. */
+    fun advanceAuto() {
+        val cur = playback ?: return
+        if (!cur.auto) return
+        val nextSrc = cur.candidates.firstOrNull() ?: return
+        requestSeq += 1
+        playback = cur.copy(
+            source = nextSrc,
+            candidates = cur.candidates.drop(1),
+            requestId = requestSeq,
+            autoIndex = cur.autoIndex + 1,
         )
     }
 
     fun playNext(next: PlayEpisode) {
         val cur = playback ?: return
-        val src = repo.sources(cur.title, next.season, next.episode).firstOrNull() ?: return
-        requestSeq += 1
-        playback = cur.copy(
-            source = src,
-            season = next.season,
-            episode = next.episode,
-            episodeTitle = next.name,
-            requestId = requestSeq,
-        )
+        scope.launch {
+            val list = repo.sources(cur.title, next.season, next.episode)
+            val src = list.firstOrNull() ?: return@launch
+            requestSeq += 1
+            playback = cur.copy(
+                source = src,
+                season = next.season,
+                episode = next.episode,
+                episodeTitle = next.name,
+                requestId = requestSeq,
+                candidates = if (cur.auto) list.filter { it.url != src.url } else emptyList(),
+                autoIndex = 0,
+                autoTotal = if (cur.auto) list.size else 0,
+            )
+        }
     }
 
     fun openSearch() {
         searchQuery = ""
         overlays = overlays + MediaOverlay.Search
-    }
-
-    fun openApps() {
-        if (overlay !is MediaOverlay.Apps) overlays = overlays + MediaOverlay.Apps
     }
 
     fun goBack() {
@@ -215,7 +243,6 @@ fun MediaApp(
                     onSearch = { openSearch() },
                     onRefresh = if (overlay == null && dock == MediaDock.Home) ({ repo.refresh(true) }) else null,
                     refreshing = loading,
-                    onApps = if (overlay is MediaOverlay.Apps) null else ({ openApps() }),
                 )
             }
 
@@ -233,8 +260,6 @@ fun MediaApp(
                         repo = repo,
                         onOpenDetail = { overlays = overlays + MediaOverlay.Detail(it) },
                     )
-
-                    MediaOverlay.Apps -> MediaAppsScreen(repo = repo)
 
                     null -> when (dock) {
                         MediaDock.Home -> MediaHomeScreen(
@@ -274,15 +299,27 @@ fun MediaApp(
             }
         }
 
-        // Source picker (modal bottom sheet inside the media Box).
+        // Source picker (modal bottom sheet inside the media Box). Sources are
+        // resolved fresh for every open (PlavioHD links are short-lived), with
+        // the embed list as fallback.
         picker?.let { req ->
+            val loaded = produceState<List<StreamSource>?>(
+                initialValue = null,
+                key1 = req.title.key,
+                key2 = req.season,
+                key3 = req.episode,
+            ) {
+                value = repo.sources(req.title, req.season, req.episode)
+            }
+            val list = loaded.value
             MediaSourceSheet(
                 request = req,
-                sources = repo.sources(req.title, req.season, req.episode),
+                sources = list.orEmpty(),
+                loading = list == null,
                 onDismiss = { picker = null },
-                onPick = { src ->
+                onPick = { src, auto ->
                     picker = null
-                    startPlayback(req, src)
+                    startPlayback(req, src, list.orEmpty(), auto)
                 },
             )
         }
@@ -297,6 +334,7 @@ fun MediaApp(
                     onClose = { playback = null },
                     onPlayNext = { next -> playNext(next) },
                     onSendToTv = { playback = req.copy(mode = PlayMode.Tv, requestId = ++requestSeq) },
+                    onSourceFailed = { advanceAuto() },
                 )
             }
         }
@@ -309,7 +347,6 @@ private fun MediaTopBar(
     onSearch: () -> Unit,
     onRefresh: (() -> Unit)?,
     refreshing: Boolean,
-    onApps: (() -> Unit)? = null,
 ) {
     Row(
         modifier = Modifier
@@ -363,14 +400,6 @@ private fun MediaTopBar(
                     onClick = onRefresh,
                 )
             }
-        }
-        if (onApps != null) {
-            WwIconButton(
-                icon = Icons.Filled.Apps,
-                contentDescription = "Apps and sources",
-                background = Color.Transparent,
-                onClick = onApps,
-            )
         }
         WwIconButton(
             icon = Icons.Filled.Search,

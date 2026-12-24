@@ -25,6 +25,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PlayCircle
 import androidx.compose.material.icons.filled.Tv
@@ -478,16 +479,18 @@ private fun EpisodeRow(
 
 /**
  * Source picker bottom sheet: provider name + subtitle, Direct streams first
- * (repo.sources already orders them that way). Picking a source starts the
- * requested mode (phone or TV).
+ * (repo.sources already orders them that way). "Auto" walks the list until a
+ * source actually plays; tapping one source plays only that one (manual).
+ * [onPick] receives the chosen source and whether Auto mode is on.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MediaSourceSheet(
     request: SourcePickerRequest,
     sources: List<StreamSource>,
+    loading: Boolean = false,
     onDismiss: () -> Unit,
-    onPick: (StreamSource) -> Unit,
+    onPick: (StreamSource, Boolean) -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
@@ -530,13 +533,72 @@ fun MediaSourceSheet(
             )
             Spacer(Modifier.height(8.dp))
 
-            if (sources.isEmpty()) {
+            if (loading) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(
+                        color = WwAccent,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        text = "Finding working sources…",
+                        color = WwMuted,
+                        fontSize = 13.sp,
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
+            } else if (sources.isEmpty()) {
                 Text(
                     text = "No sources available for this title.",
                     color = WwMuted,
                     fontSize = 13.sp,
                 )
             } else {
+                // Auto: try the best source first and keep moving down the
+                // list whenever one fails.
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 8.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(WwAccent.copy(alpha = 0.22f))
+                        .border(1.dp, WwAccent, RoundedCornerShape(10.dp))
+                        .clickable { onPick(sources.first(), true) }
+                        .padding(horizontal = 12.dp, vertical = 11.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Bolt,
+                        contentDescription = null,
+                        tint = WwText,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Auto — best working source",
+                            color = WwText,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = "Tries ${sources.size} source(s) in order until one plays",
+                            color = WwMuted,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Icon(
+                        imageVector = if (request.mode == PlayMode.Tv) Icons.Filled.Tv else Icons.Filled.PlayArrow,
+                        contentDescription = null,
+                        tint = WwText,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -555,7 +617,7 @@ fun MediaSourceSheet(
                                     if (src.isDirect) WwAccent.copy(alpha = 0.55f) else WwBorder,
                                     RoundedCornerShape(10.dp),
                                 )
-                                .clickable { onPick(src) }
+                                .clickable { onPick(src, false) }
                                 .padding(horizontal = 12.dp, vertical = 11.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
@@ -611,8 +673,8 @@ fun MediaSourceSheet(
 
             Spacer(Modifier.height(10.dp))
             Text(
-                text = "Sources are third-party embeds; CastPanel does not host any video. " +
-                    "Embed providers may show their own ads or pop-ups; if one does not load, try another source.",
+                text = "Community sources (PlavioHD + embed providers) are third-party links; CastPanel does not host " +
+                    "any video. Auto is best for phone playback; for TV, a manual direct source is the most reliable.",
                 color = WwMuted,
                 fontSize = 10.sp,
                 lineHeight = 14.sp,

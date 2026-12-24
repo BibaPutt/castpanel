@@ -609,8 +609,23 @@ class MediaRepository(context: Context, private val scope: CoroutineScope) {
     // Sources
     // -----------------------------------------------------------------------
 
-    fun sources(title: MediaTitle, season: Int?, episode: Int?): List<StreamSource> =
-        SourceTemplates.forTitle(title, season, episode)
+    /**
+     * Every source for a title, best first: PlavioHD direct streams (HLS /
+     * DASH / direct files, freshly resolved because the URLs are signed and
+     * short-lived) followed by the embed providers in [SourceTemplates] as
+     * fallback. Bundled direct titles skip the network. Never throws: a
+     * PlavioHD failure just leaves the embed list.
+     */
+    suspend fun sources(title: MediaTitle, season: Int?, episode: Int?): List<StreamSource> =
+        withContext(Dispatchers.IO) {
+            val templates = SourceTemplates.forTitle(title, season, episode)
+            if (!title.directUrl.isNullOrBlank()) return@withContext templates
+            val direct = runCatching { PlavioSource.fetch(client, title, season, episode) }.getOrDefault(emptyList())
+            if (direct.isEmpty()) return@withContext templates
+            val out = LinkedHashMap<String, StreamSource>()
+            (direct + templates).forEach { src -> if (src.url.isNotBlank()) out.putIfAbsent(src.url, src) }
+            out.values.toList()
+        }
 
     // -----------------------------------------------------------------------
     // Sources & apps catalog (bundled, offline)

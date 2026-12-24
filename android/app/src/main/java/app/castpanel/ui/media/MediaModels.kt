@@ -97,6 +97,8 @@ data class StreamSource(
     val subtitle: String = "",
     val embedUrl: String,
     val directUrl: String? = null,
+    /** Per-source request headers for direct streams (Referer / User-Agent / Origin ...). */
+    val headers: Map<String, String> = emptyMap(),
 ) {
     val url: String get() = directUrl ?: embedUrl
     val isDirect: Boolean get() = !directUrl.isNullOrBlank()
