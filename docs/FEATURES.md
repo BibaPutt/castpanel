@@ -164,8 +164,8 @@ These actions run from the phone but execute on the Pi through narrowly scoped r
 | Action | What it actually does |
 | --- | --- |
 | **Clean memory** | `sync; echo 3 > /proc/sys/vm/drop_caches` — releases unused page cache only. Running apps and buffers are not killed. |
-| **Reboot TV** | `/usr/bin/systemctl reboot` on the Pi after confirmation. |
-| **Power off TV** | `/usr/bin/systemctl poweroff` on the Pi after confirmation. |
+| **Reboot Pi** | `/usr/bin/systemctl reboot` on the Pi after confirmation. |
+| **Power off Pi** | `/usr/bin/systemctl poweroff` on the Pi after confirmation. |
 | **Bluetooth audio** | Starts/stops `bluetooth.service` and `bluealsa.service`. |
 
 The **Diagnostics** area reports what the Pi can measure: SoC temperature (`vcgencmd measure_temp`), uptime, model, current PSU throttle flags (`vcgencmd get_throttled`), and live stream information from the active watch session. The **TV picture scale** control adjusts how the video plane is fitted to the panel (useful if your TV overscans).
@@ -176,9 +176,7 @@ The **Diagnostics** area reports what the Pi can measure: SoC temperature (`vcge
 | --- | --- |
 | **Home / Cast** | Shows what is on TV — including playback started from another paired phone — with transport controls that fit the stream kind, "Stop on TV", the receiver chip and the main action button. The watch transport adds caption and audio dropdowns when a session is active. Long-press the "CastPanel" title to toggle the TV debug overlay. |
 | **Movies & TV** | WatchWave in a built-in WebView browser with a TV-only "Play on TV" cast sheet listing the player servers found for the title, StreamRip rows and a Harbour fallback. Back first walks the site history. |
-| **Receivers** | Discovered receivers, pairing code entry, manual IP fallback, selected receiver details. |
-| **Settings** | Receiver pairing reset, quality/bitrate preferences, playback and ambient idle controls, Bluetooth audio, LED panel, TV picture scale, diagnostics, and About. |
-| **Receiver sheet** | Opens from the receiver chip: device details, TV remote, ambient photos, LED panel, and Pi system actions (clean memory, reboot, power off). |
+| **Settings** | **Receiver** (discovered receivers, pairing code entry, manual IP fallback, paired receiver, reset pairing, **TV status** card with live TV screen preview + Clean memory / Reboot Pi / Power off Pi), quality/bitrate preferences, playback and ambient idle controls, Bluetooth audio, LED panel, TV picture scale, diagnostics, and About. |
 | **Live TV** | Catalogue search and filters, M3U playlists, My TV, channel sources and quality chips. |
 | **TV Remote** | CEC direction pad, media keys, volume and TV power. |
 | **Ambient Photos** | Album links, active album selection, photo grid, rotate, show now, delete/undo, resync. |

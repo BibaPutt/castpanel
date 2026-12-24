@@ -96,15 +96,15 @@ When **another paired phone** starts something, the Home screen switches to the 
 
 **Long-press the "CastPanel" wordmark** at the top to toggle the TV debug stats overlay. The same switch lives in **Settings → Diagnostics**.
 
-### Receivers tab
+### Receiver (in Settings)
 
-Lists discovered receivers with latency/status, the selected receiver, the pairing-code field and **Pair**, plus **Manual IP**. Use this to switch between Pis or pair a second device.
+Discovered receivers with latency/status, the selected receiver, the pairing-code field and **Pair**, plus **Manual IP**. Use this to switch between Pis or pair a second device.
 
 ### Settings
 
 Grouped sections:
 
-- **Receiver** — current receiver, auto/manual address, reset pairing token.
+- **Receiver** — current receiver, reset pairing token, pairing a new receiver, and a **TV status** card: live TV screen preview (refreshed every few seconds while the section is open), TV screen state, latency, ambient slideshow, Pi temperature/power/memory, and **Clean memory**, **Reboot Pi**, **Power off Pi**. Reboot and power-off ask for confirmation.
 - **LED Panel** — open the LED controls; shows driver/availability.
 - **Bluetooth audio** — enable, scan, pair/connect a headset, switch audio back to TV.
 - **Playback / quality** — stream quality and audio/video bitrate preferences used by the resolver.
@@ -112,10 +112,6 @@ Grouped sections:
 - **Diagnostics** — "TV video debug overlay" switch, Pi temperature/uptime/throttle/stream details.
 - **TV picture scale** — fit/scale the video plane for your TV.
 - **About** — app and build information.
-
-### Receiver sheet
-
-Opened from the receiver chip on Home. It gathers the things tied to the selected Pi: details, TV Remote, Ambient Photos, LED Panel, and system actions (**Clean memory**, **Reboot TV**, **Power off TV**). Reboot and power-off ask for confirmation.
 
 ### Live TV
 
