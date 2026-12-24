@@ -108,9 +108,12 @@ private data class TrackChoice(
     val selected: Boolean,
 )
 
-private enum class TrackSheet { None, Subtitles, Audio }
+private enum class TrackSheet { None, Subtitles, Audio, Speed }
 
 private val SPEED_STEPS = listOf(0.75f, 1f, 1.25f, 1.5f, 2f)
+
+/** Manual speed choices offered for TV playback (sent as-is to the Pi). */
+private val TV_SPEEDS = listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 1.75f, 2f)
 
 private fun speedLabel(speed: Float): String {
     val rounded = (speed * 100f).roundToInt() / 100.0
@@ -810,6 +813,9 @@ private fun PhonePlayer(
                 onDismiss = { trackSheet = TrackSheet.None },
             )
         }
+
+        // Speed choices only exist in the TV remote; the phone player keeps its own chip.
+        TrackSheet.Speed -> Unit
     }
 }
 
@@ -862,7 +868,15 @@ private fun TvPlayer(
         if (retryTick == 0) {
             repo.recordPlay(title, request.season, request.episode, request.episodeTitle, resumeSec, 0.0, "tv")
         }
-        state.playOnTvDirect(request.source.url, displayTitle)
+        // CDNs may need headers (Flickola/VidRift HLS: Referer + browser UA).
+        fun header(name: String): String =
+            request.source.headers.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value.orEmpty()
+        state.playOnTvDirect(
+            request.source.url,
+            displayTitle,
+            referer = header("Referer"),
+            userAgent = header("User-Agent"),
+        )
         armed = true
     }
 
@@ -1114,7 +1128,7 @@ private fun TvPlayer(
                     WwChip(
                         text = "Speed ${speedLabel(ws?.speed ?: 1f)}",
                         selected = (ws?.speed ?: 1f) != 1f,
-                        onClick = { if (connected) state.watchCycleSpeed() },
+                        onClick = { if (connected) trackSheet = TrackSheet.Speed },
                     )
                     WwChip(
                         text = if (ws?.sid != null) "Captions on" else "Captions",
@@ -1198,6 +1212,20 @@ private fun TvPlayer(
                 onPick = { idx ->
                     trackSheet = TrackSheet.None
                     audio.getOrNull(idx)?.let { state.watchSelectAudio(it.id) }
+                },
+                onDismiss = { trackSheet = TrackSheet.None },
+            )
+        }
+
+        TrackSheet.Speed -> {
+            val cur = ws?.speed ?: 1f
+            val options = TV_SPEEDS.map { s -> speedLabel(s) to (kotlin.math.abs(s - cur) < 0.01f) }
+            OptionSheetDialog(
+                title = "Speed (TV)",
+                options = options,
+                onPick = { idx ->
+                    trackSheet = TrackSheet.None
+                    TV_SPEEDS.getOrNull(idx)?.let { state.watchSetSpeed(it) }
                 },
                 onDismiss = { trackSheet = TrackSheet.None },
             )

@@ -136,4 +136,35 @@ class StreamRipSourceTest {
         assertEquals("https://cdn.example:8443", originOf("https://cdn.example:8443/a/b.m3u8?x=1"))
         assertEquals("", originOf("blob:https://watchwave.pro/1"))
     }
+
+    @Test
+    fun cardTitleRefAcceptsOnlyMovieOrTvWithNumericId() {
+        assertEquals("movie:238", cardTitleRef("movie", "238")!!.key)
+        assertEquals("tv:1396", cardTitleRef(" TV ", " 1396 ")!!.key)
+        assertNull(cardTitleRef("anime", "21"))
+        assertNull(cardTitleRef("person", "287"))
+        assertNull(cardTitleRef("movie", ""))
+        assertNull(cardTitleRef("movie", "abc"))
+        assertNull(cardTitleRef(null, "238"))
+        assertNull(cardTitleRef("movie", "1234567890123"))
+    }
+
+    @Test
+    fun pickTitleRefMostRecentSignalWins() {
+        val url = WatchWaveTitle("movie", "550")
+        val card = WatchWaveTitle("movie", "238")
+        // Opening a title dialog from search (card) after a /title/ page opened.
+        assertEquals(card.key, pickTitleRef(url, 1L, null, 0L, card, 5L)!!.key)
+        // Closing back to a /title/ page later.
+        assertEquals(url.key, pickTitleRef(url, 9L, null, 0L, card, 5L)!!.key)
+        // Embed and card describe the same title: the embed carries S/E.
+        val ep = WatchWaveTitle("tv", "1396", 2, 3)
+        val same = WatchWaveTitle("tv", "1396")
+        assertEquals(ep.key, pickTitleRef(null, 0L, ep, 4L, same, 7L)!!.key)
+        assertEquals(3, pickTitleRef(null, 0L, ep, 4L, same, 7L)!!.episode)
+        // No signal at all.
+        assertNull(pickTitleRef(null, 0L, null, 0L, null, 0L))
+        // Embed wins when a cached detail call (same title) came after it.
+        assertEquals(ep.key, pickTitleRef(null, 0L, ep, 4L, same, 7L)!!.key)
+    }
 }

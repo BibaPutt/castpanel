@@ -112,7 +112,7 @@ fun WatchTransportBar(
     onSkipBack: () -> Unit = {},
     onSkipForward: () -> Unit = {},
     onSeekTo: (Double) -> Unit = {},
-    onCycleSpeed: () -> Unit = {},
+    onSelectSpeed: (Float) -> Unit = {},
     onSelectCaption: (Int?) -> Unit = {},
     onSelectAudio: (Int) -> Unit = {},
     onVolume: (Int) -> Unit = {},
@@ -185,13 +185,11 @@ fun WatchTransportBar(
             horizontalArrangement = Arrangement.SpaceEvenly,
             verticalArrangement = Arrangement.Center,
         ) {
-            TextButton(onClick = onCycleSpeed, enabled = enabled) {
-                Text(
-                    text = "${fmtWatchSpeed(status?.speed ?: 1f)}\u00d7",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
-            }
+            WatchSpeedDropdown(
+                speed = status?.speed ?: 1f,
+                enabled = enabled,
+                onPick = onSelectSpeed,
+            )
             TrackDropdown(
                 title = "Captions",
                 value = captionValue,
@@ -231,6 +229,59 @@ fun WatchTransportBar(
                 enabled = enabled,
                 modifier = Modifier.weight(1f).padding(start = 8.dp),
             )
+        }
+    }
+}
+
+/** Manual playback-speed picker for the TV (any of these values is sent as-is). */
+private val WATCH_SPEEDS = listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 1.75f, 2f)
+
+@Composable
+private fun WatchSpeedDropdown(speed: Float, enabled: Boolean, onPick: (Float) -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    val changed = kotlin.math.abs(speed - 1f) > 0.01f
+    Box {
+        TextButton(
+            onClick = { open = true },
+            enabled = enabled,
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+        ) {
+            Text(
+                text = "Speed: ${fmtWatchSpeed(speed)}\u00d7",
+                style = MaterialTheme.typography.titleSmall,
+                maxLines = 1,
+                softWrap = false,
+                color = if (changed) MaterialTheme.colorScheme.primary
+                else MaterialTheme.colorScheme.onSurface,
+            )
+            Icon(
+                imageVector = Icons.Filled.ArrowDropDown,
+                contentDescription = "Choose playback speed",
+                tint = if (changed) MaterialTheme.colorScheme.primary
+                else MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.size(20.dp),
+            )
+        }
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            WATCH_SPEEDS.forEach { s ->
+                val selected = kotlin.math.abs(s - speed) < 0.01f
+                DropdownMenuItem(
+                    text = { Text("${fmtWatchSpeed(s)}\u00d7") },
+                    leadingIcon = if (selected) {
+                        {
+                            Icon(
+                                imageVector = Icons.Filled.Check,
+                                contentDescription = "Selected",
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    } else null,
+                    onClick = {
+                        open = false
+                        onPick(s)
+                    },
+                )
+            }
         }
     }
 }

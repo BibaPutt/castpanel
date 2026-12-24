@@ -288,6 +288,7 @@ class ReceiverState:
                                       # the picture instead of leading it.
         # Lane AF-2 (link casting): phone-resolved direct stream URL.
         self.link_active = False
+        self.link_pending = False   # link start in flight (ambient must not race)
         self.link_title = ""
         self.link_kind = "link"   # link | live | movie | web
         self.link_skip = []  # [(start,end)] SponsorBlock-style segments
@@ -904,7 +905,9 @@ def to_idle(reason):
     This is the only function that chooses the idle screen. It is guarded by
     MPV_TRANSITION_LOCK and obeys the desired ambient flag at execution time."""
     with MPV_TRANSITION_LOCK:
-        if STATE.ambient_enabled and not STATE.casting and not STATE.link_active:
+        STATE.link_pending = False
+        if (STATE.ambient_enabled and not STATE.casting
+                and not STATE.link_active and not STATE.link_pending):
             STATE.phase = PHASE_AMBIENT_STARTING
             if _ambient_try_playlist():
                 STATE.ambient_retry_at = 0.0
@@ -951,12 +954,14 @@ def to_idle(reason):
 def _ambient_retry_if_idle():
     """Retry ambient without reloading the idle card (prevents flicker and
     lets a late photo download or recovered IPC restore the slideshow)."""
-    if STATE.casting or STATE.link_active or STATE.screen != "idle":
+    if STATE.casting or STATE.link_active or STATE.link_pending \
+            or STATE.screen != "idle":
         return False
     if not STATE.ambient_enabled:
         return False
     with MPV_TRANSITION_LOCK:
-        if (STATE.casting or STATE.link_active or STATE.screen != "idle"
+        if (STATE.casting or STATE.link_active or STATE.link_pending
+                or STATE.screen != "idle"
                 or not STATE.ambient_enabled):
             return False
         STATE.phase = PHASE_AMBIENT_STARTING
@@ -2282,7 +2287,11 @@ def _ambient_try_playlist():
     playlist (8 s each, looped). Runs under MPV_TRANSITION_LOCK
     from to_idle; False -> caller falls back to the pairing card.
     Verifies the real playlist count before declaring success."""
-    if not STATE.ambient_enabled or STATE.casting or STATE.link_active:
+    if (not STATE.ambient_enabled or STATE.casting or STATE.link_active
+            or STATE.link_pending):
+        STATE.ambient_order = None
+        return False
+    if not getattr(STATE, "mpv_up", False):
         STATE.ambient_order = None
         return False
     photos = _ambient_play_photos()
@@ -2361,7 +2370,8 @@ def _ambient_try_playlist():
         return False
     # Desired state may have changed while IPC was loading (toggle OFF or
     # RTSP PLAY started). The lock owner reconciles; do not report success.
-    if not STATE.ambient_enabled or STATE.casting or STATE.link_active:
+    if (not STATE.ambient_enabled or STATE.casting or STATE.link_active
+            or STATE.link_pending):
         STATE.ambient_order = None
         STATE.phase = PHASE_RECOVERING
         return False
@@ -2430,12 +2440,26 @@ def _ambient_osd_loop():
                 # and no playback owns the TV. Bounded retry; no flicker.
                 if (STATE.ambient_enabled and STATE.screen == "idle"
                         and not STATE.casting and not STATE.link_active
+                        and not STATE.link_pending
                         and time.monotonic() - getattr(STATE, "ambient_retry_at", 0.0)
                         >= AMBIENT_RETRY_SECONDS):
                     _ambient_retry_if_idle()
                 continue
+            if (STATE.link_pending or STATE.link_active or STATE.casting):
+                last_key = None
+                continue
             path = _mpv_get("path")
-            meta = _ambient_meta_for_path(path) if path else {}
+            # Only paint the slideshow ASS over an actual slideshow photo.
+            # A stream/idle card path here means a link start is mid-flight:
+            # sub-adding the pairing-code ASS over video was field bug
+            # 2026-12-24 ("TV only shows the pairing code").
+            if not path or not str(path).startswith(AMBIENT_DIR):
+                last_key = None
+                continue
+            meta = _ambient_meta_for_path(path)
+            if not meta:
+                last_key = None
+                continue
             weather = _ambient_weather()
             index = total = None
             if path:
@@ -2456,6 +2480,10 @@ def _ambient_osd_loop():
             key = (path, STATE.pair_code, STATE.paired, weather,
                    meta.get("album"), meta.get("date_ms"), index, total)
             if key == last_key:
+                continue
+            if (STATE.link_pending or STATE.link_active or STATE.casting
+                    or STATE.screen != "ambient"):
+                last_key = None
                 continue
             last_key = key
             render_ambient_ass(AMBIENT_ASS_PATH, STATE, meta, index,
@@ -3213,15 +3241,50 @@ def to_audio_png(gen=None):
         _queue_live("img", au, 0)
 
 
+def _pid_is_mpv(pid):
+    try:
+        with open("/proc/%d/comm" % int(pid), "r") as fh:
+            return fh.read().strip() == "mpv"
+    except Exception:
+        return False
+
+
 def mpv_health_loop():
     """WH021 T06: watch IPC health. Boot -> idle. Death -> the
     castpanel-mpv systemd unit restarts the process -> re-apply idle
     and end any session honestly (phone sees the RTSP conn close; it
-    never shows a fake LIVE against a dead player)."""
+    never shows a fake LIVE against a dead player).
+
+    Wedge watchdog (field 2026-12-24): a live-but-hung mpv (IPC socket
+    accepts then resets, 746 threads, cgroup pids.max hit) stayed on the
+    TV pairing code forever and every cast failed as link_unplayable.
+    3 failed health polls in a row -> SIGKILL our own mpv process; the
+    castpanel-mpv unit (Restart=always) starts a fresh one and the
+    transition below ends any session honestly."""
     was_up = False
+    fail_streak = 0
+    last_kill_at = 0.0
     while True:
         time.sleep(2)
         up = _mpv_get("mpv-version") is not None
+        now_m = time.monotonic()
+        if up:
+            fail_streak = 0
+        else:
+            fail_streak += 1
+            try:
+                pid = int(STATE.mpv_pid or 0)
+            except Exception:
+                pid = 0
+            if (fail_streak >= 3 and pid > 0 and _pid_is_mpv(pid)
+                    and now_m - last_kill_at >= 30):
+                last_kill_at = now_m
+                log("mpv watchdog: IPC dead %d polls; killing wedged mpv pid=%d"
+                    % (fail_streak, pid))
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError as exc:
+                    log("mpv watchdog kill failed:", exc)
         if up and not was_up:
             pid = _mpv_get("pid")
             STATE.mpv_up = True
@@ -3382,7 +3445,8 @@ def _display_connected():
 
 def start_link_player(url, audio_url, title, vcodec="", skip_segments=None,
                       rung="", bitrate_bps=0, start_pos=0.0, reresolve=False,
-                      fast=False, thumb="", is_live=False, referrer=""):
+                      fast=False, thumb="", is_live=False, referrer="",
+                      user_agent=""):
     """Lane AF-2 via the ONE mpv (WH021): per-file hwdec/cache, loadfile
     replace, ack `playing` only after a real time-pos (WH015 section 3
     honesty). Returns (ok, err)."""
@@ -3431,60 +3495,73 @@ def start_link_player(url, audio_url, title, vcodec="", skip_segments=None,
         STATE.watch_last_switch = time.time()
         STATE.link_duration = 0.0
         STATE.phase = PHASE_PLAYBACK_STARTING
-        # zero-copy V4L2 -> DRM_PRIME -> HVS primary plane (mpv issue #5405/#8545)
-        _mpv_cmd("set_property", "hwdec", "v4l2m2m" if h264 else "no")
-        _apply_zoom(IPTV.get_global_zoom())
-        _mpv_cmd("set_property", "pause", False)  # no opening cache hold; start as soon as playable
-        _mpv_cmd("set_property", "speed", 1)
-        _set_loop(False)
-        _ambient_props_off()  # WH026: slideshow props never leak into Watch
-        # WH021 Task 5.1: real demuxer cache pulled ahead of playback
-        # (target 10-30 s buffered before first frame under load);
-        # first-frame latency is logged for that measurement.
-        # No loadfile options dict (mpv 0.40 rejects it over IPC —
-        # see mpv_loadfile); set the same props before loading and
-        # audio-add the separate track after.
-        # WH024 watch mode: ONE mpv-native sliding window (no manual
-        # prebuffer, no full download, no opening hold). Cache is
-        # RAM-bounded (64 MiB default, knob watchMaxBytesMiB); 30 s
-        # readahead (knob watchCacheSecs) is a sliding window, not a
-        # start delay. cache-pause-initial is always off; a mid-stream
-        # stall resumes with watchRebufferWait (1 s default).
-        # Mirror lanes reset every one of these props.
-        _watch_secs = int(_watch_knob("watchCacheSecs", 30))
-        # 64 MiB default (was 150): the 1 GB Pi must keep headroom for
-        # the single mpv + system; settings.json can still override.
-        _watch_mib = int(_watch_knob("watchMaxBytesMiB", 64))
-        _mpv_cmd("set_property", "cache", "yes")
-        _mpv_cmd("set_property", "cache-secs", str(_watch_secs))
-        _mpv_cmd("set_property", "demuxer-max-bytes", "%dMiB" % _watch_mib)
-        _mpv_cmd("set_property", "demuxer-max-back-bytes", "16MiB")
-        _mpv_cmd("set_property", "demuxer-readahead-secs", str(_watch_secs))
-        _mpv_cmd("set_property", "cache-on-disk", "no")
-        _mpv_cmd("set_property", "cache-pause", "yes")
-        _mpv_cmd("set_property", "cache-pause-initial", "no")
-        _mpv_cmd("set_property", "cache-pause-wait",
-                 "1" if fast else
-                 str(int(_watch_knob("watchRebufferWait", 1))))
-        t0 = time.monotonic()
-        _clear_audio_files()
-        _mpv_cmd("set_property", "demuxer-lavf-format", "")
-        _mpv_cmd("set_property", "alang", "en,eng,english")
-        if referrer:
-            _mpv_cmd("set_property", "http-header-fields",
-                     ["Referer: " + str(referrer)])
-        else:
-            _mpv_cmd("set_property", "http-header-fields", [])
-        ok_link = mpv_loadfile(url)
-        # NOTE: separate audio is audio-added only AFTER time-pos
-        # proves the demuxer is up (immediate audio-add fails with
-        # "error running command" while opening, field 2026-12-15).
+        STATE.link_pending = True
         STATE.screen = "link"
+        # Serialize with to_idle/_ambient_try_playlist: the ambient loop
+        # used to load the photo playlist AFTER our loadfile and painted
+        # the pairing ASS over the stream (field 2026-12-24).
+        MPV_TRANSITION_LOCK.acquire()
         try:
-            _mpv_cmd("script-message-to", "castpanel-stats", "watch-begin",
-                     "0")
-        except Exception:
-            pass
+            # zero-copy V4L2 -> DRM_PRIME -> HVS primary plane (mpv issue #5405/#8545)
+            _mpv_cmd("set_property", "hwdec", "v4l2m2m" if h264 else "no")
+            _apply_zoom(IPTV.get_global_zoom())
+            _mpv_cmd("set_property", "pause", False)  # no opening cache hold; start as soon as playable
+            _mpv_cmd("set_property", "speed", 1)
+            _set_loop(False)
+            _ambient_props_off()  # WH026: slideshow props never leak into Watch
+            # WH021 Task 5.1: real demuxer cache pulled ahead of playback
+            # (target 10-30 s buffered before first frame under load);
+            # first-frame latency is logged for that measurement.
+            # No loadfile options dict (mpv 0.40 rejects it over IPC —
+            # see mpv_loadfile); set the same props before loading and
+            # audio-add the separate track after.
+            # WH024 watch mode: ONE mpv-native sliding window (no manual
+            # prebuffer, no full download, no opening hold). Cache is
+            # RAM-bounded (64 MiB default, knob watchMaxBytesMiB); 30 s
+            # readahead (knob watchCacheSecs) is a sliding window, not a
+            # start delay. cache-pause-initial is always off; a mid-stream
+            # stall resumes with watchRebufferWait (1 s default).
+            # Mirror lanes reset every one of these props.
+            _watch_secs = int(_watch_knob("watchCacheSecs", 30))
+            # 64 MiB default (was 150): the 1 GB Pi must keep headroom for
+            # the single mpv + system; settings.json can still override.
+            _watch_mib = int(_watch_knob("watchMaxBytesMiB", 64))
+            _mpv_cmd("set_property", "cache", "yes")
+            _mpv_cmd("set_property", "cache-secs", str(_watch_secs))
+            _mpv_cmd("set_property", "demuxer-max-bytes", "%dMiB" % _watch_mib)
+            _mpv_cmd("set_property", "demuxer-max-back-bytes", "16MiB")
+            _mpv_cmd("set_property", "demuxer-readahead-secs", str(_watch_secs))
+            _mpv_cmd("set_property", "cache-on-disk", "no")
+            _mpv_cmd("set_property", "cache-pause", "yes")
+            _mpv_cmd("set_property", "cache-pause-initial", "no")
+            _mpv_cmd("set_property", "cache-pause-wait",
+                     "1" if fast else
+                     str(int(_watch_knob("watchRebufferWait", 1))))
+            t0 = time.monotonic()
+            _clear_audio_files()
+            _mpv_cmd("set_property", "demuxer-lavf-format", "")
+            _mpv_cmd("set_property", "alang", "en,eng,english")
+            # Some CDNs hotlink-block headerless requests (Flickola/VidRift HLS
+            # 404s without a Referer and 403s non-browser UAs). The phone sends
+            # the headers it saw the link need in session.start.media.
+            hdr_fields = []
+            if referrer:
+                hdr_fields.append("Referer: " + str(referrer))
+            if user_agent:
+                hdr_fields.append("User-Agent: " + str(user_agent))
+            _mpv_cmd("set_property", "http-header-fields", hdr_fields)
+            ok_link = mpv_loadfile(url)
+            # NOTE: separate audio is audio-added only AFTER time-pos
+            # proves the demuxer is up (immediate audio-add fails with
+            # "error running command" while opening, field 2026-12-15).
+            STATE.screen = "link"
+            try:
+                _mpv_cmd("script-message-to", "castpanel-stats", "watch-begin",
+                         "0")
+            except Exception:
+                pass
+        finally:
+            MPV_TRANSITION_LOCK.release()
     # WH024 watch mode: mpv's native cache IS the sliding window now.
     # No full-screen opening bar (cache-pause-initial=no): playback starts
     # as soon as enough is buffered to play. Steady-state stalls only get
@@ -3498,9 +3575,23 @@ def start_link_player(url, audio_url, title, vcodec="", skip_segments=None,
     buf_deadline = t0 + (25 if reresolve else 75)
     seek_done = start_pos <= 5
     buffer_released = False
+    ipc_dead_at = None
+    ipc_dead_fail = False
     while time.monotonic() < buf_deadline:
         if STATE.session_gen != gen:
             return False, "link_unplayable"
+        # Fast fail: a wedged/dead mpv never produces time-pos. Waiting the
+        # full 75+20 s only left the phone spinning on "connecting" (field
+        # 2026-12-24). 8 s of dead IPC -> honest link_unplayable so the
+        # phone can retry while the watchdog replaces mpv.
+        if _mpv_get("mpv-version") is None:
+            if ipc_dead_at is None:
+                ipc_dead_at = time.monotonic()
+            elif time.monotonic() - ipc_dead_at >= 8:
+                ipc_dead_fail = True
+                break
+        else:
+            ipc_dead_at = None
         pos = _link_time_pos()
         if pos is not None and not seek_done:
             _mpv_cmd("seek", start_pos, "absolute")
@@ -3512,6 +3603,18 @@ def start_link_player(url, audio_url, title, vcodec="", skip_segments=None,
         if reresolve and pos is not None and time.monotonic() - t0 > 8:
             break  # resume accepted onto the spinner; watcher confirms
         time.sleep(0.25)
+    if ipc_dead_fail:
+        log("link start aborted: mpv IPC dead ~8s during buffer wait")
+        with CAST_LOCK:
+            if STATE.session_gen == gen:
+                STATE.link_pending = False
+                STATE.link_active = False
+                STATE.link_skip = []
+                STATE.link_title = ""
+                STATE.watch_started = False
+                STATE.session_id = ""
+                to_idle("link start: mpv IPC dead")
+        return False, "link_unplayable"
     log("link buffer wait done pos=%s ahead=%ss released=%s after %.1fs"
         % (_link_time_pos(), _mpv_get("demuxer-cache-duration"),
            buffer_released, time.monotonic() - t0))
@@ -3519,9 +3622,17 @@ def start_link_player(url, audio_url, title, vcodec="", skip_segments=None,
     loaded = False
     audio_added = not audio_url
     audio_tries = 0
+    ipc_dead_at = None
     while time.monotonic() < deadline:
         if STATE.session_gen != gen:
             return False, "link_unplayable"  # superseded/stopped mid-load
+        if _mpv_get("mpv-version") is None:
+            if ipc_dead_at is None:
+                ipc_dead_at = time.monotonic()
+            elif time.monotonic() - ipc_dead_at >= 8:
+                break
+        else:
+            ipc_dead_at = None
         if (_link_time_pos() is not None
                 and (buffer_released or reresolve
                      or _mpv_get("paused-for-cache") is False)):
@@ -3555,6 +3666,7 @@ def start_link_player(url, audio_url, title, vcodec="", skip_segments=None,
             return False, "link_unplayable"
         if loaded and _link_time_pos() is not None:
             STATE.link_active = True
+            STATE.link_pending = False
             STATE.link_title = title or url
             STATE.watch_started = True
             STATE.phase = PHASE_PLAYBACK_ACTIVE
@@ -3563,7 +3675,12 @@ def start_link_player(url, audio_url, title, vcodec="", skip_segments=None,
             threading.Thread(target=_link_watcher, args=(gen,),
                              daemon=True, name="link-watch").start()
         else:
+            STATE.link_pending = False
+            STATE.link_active = False
             STATE.link_skip = []
+            STATE.link_title = ""
+            STATE.watch_started = False
+            STATE.session_id = ""
             to_idle("link load failed")
             log("link load failed (no time-pos in 20s): %s" % url)
             return False, "link_unplayable"
@@ -8800,6 +8917,10 @@ class Handler(BaseHTTPRequestHandler):
                     skip_segments = media.get("skipSegments")
                     rung = str(media.get("rung", ""))
                     reresolve = bool(media.get("reresolve"))
+                    # Optional playback headers from the phone (Referer /
+                    # User-Agent) for CDNs that need them on the media URL.
+                    req_referer = str(media.get("referer") or "").strip()
+                    req_user_agent = str(media.get("userAgent") or "").strip()
                     send = self._send_json
                     gen0 = STATE.session_gen
 
@@ -8819,7 +8940,7 @@ class Handler(BaseHTTPRequestHandler):
                                 end_cast_session("link takeover")
                             play_url, play_audio = url, audio_url
                             play_title, play_vcodec = title, vcodec
-                            referrer, page_source = "", ""
+                            referrer, page_source = req_referer, ""
                             if not vcodec and not _is_direct_media_url(url):
                                 log("page link -> Pi web resolve: %s" % url[:160])
                                 try:
@@ -8841,7 +8962,7 @@ class Handler(BaseHTTPRequestHandler):
                                 play_audio = wr.get("audio_url") or None
                                 play_title = title or wr.get("title") or url
                                 play_vcodec = wr.get("vcodec") or ""
-                                referrer = wr.get("referrer") or ""
+                                referrer = wr.get("referrer") or referrer
                                 page_source = url
                             pre = STATE.session_gen
                             ok, err = start_link_player(
@@ -8849,7 +8970,7 @@ class Handler(BaseHTTPRequestHandler):
                                 skip_segments, rung=rung,
                                 bitrate_bps=bitrate_bps, start_pos=resume_pos,
                                 reresolve=reresolve, is_live=is_live,
-                                referrer=referrer)
+                                referrer=referrer, user_agent=req_user_agent)
                             if ok and page_source:
                                 with CAST_LOCK:
                                     if STATE.session_gen == pre + 1:

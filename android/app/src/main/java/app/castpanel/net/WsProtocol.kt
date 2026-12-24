@@ -72,6 +72,8 @@ internal object WsProtocol {
         resumePos: Double = 0.0,
         reresolve: Boolean = false,
         isLive: Boolean = false,
+        referer: String = "",
+        userAgent: String = "",
     ): JSONObject {
         val media = JSONObject()
             .put("url", url)
@@ -84,6 +86,9 @@ internal object WsProtocol {
         if (resumePos > 0.0) media.put("resumePos", resumePos)
         if (reresolve) media.put("reresolve", true)
         if (isLive) media.put("isLive", true)
+        // HTTP headers the CDN needs (e.g. Flickola/VidRift HLS: Referer + browser UA).
+        if (referer.isNotBlank()) media.put("referer", referer)
+        if (userAgent.isNotBlank()) media.put("userAgent", userAgent)
         if (skipSegments.isNotEmpty()) {
             val arr = org.json.JSONArray()
             skipSegments.forEach { (s, e) ->

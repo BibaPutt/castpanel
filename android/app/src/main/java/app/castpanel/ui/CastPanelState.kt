@@ -1331,7 +1331,13 @@ class CastPanelState(context: Context) {
      * directly and runs its web_resolve for embed pages. Used by the
      * WatchWave-style Movies & TV section's "Play on TV".
      */
-    fun playOnTvDirect(url: String, title: String, isLive: Boolean = false) {
+    fun playOnTvDirect(
+        url: String,
+        title: String,
+        isLive: Boolean = false,
+        referer: String = "",
+        userAgent: String = "",
+    ) {
         linkAckJob?.cancel()
         _linkQuality.value = ""
         if (controlStatus.value != ControlStatus.Connected) {
@@ -1343,7 +1349,12 @@ class CastPanelState(context: Context) {
         _linkState.value = LinkUiState.WaitingPiAck
         lastLinkText = url
         lastLinkKey = url.take(120)
-        control.sendJson(WsProtocol.sessionStartLink(url, null, title, "", "", isLive = isLive))
+        control.sendJson(
+            WsProtocol.sessionStartLink(
+                url, null, title, "", "", isLive = isLive,
+                referer = referer, userAgent = userAgent,
+            ),
+        )
         linkAckJob = scope.launch {
             delay(LINK_ACK_TIMEOUT_MS)
             if (_linkState.value is LinkUiState.WaitingPiAck) {
@@ -1352,7 +1363,7 @@ class CastPanelState(context: Context) {
                 )
             }
         }
-        Log.i(TAG, "direct play sent to Pi: '$title' live=$isLive")
+        Log.i(TAG, "direct play sent to Pi: '$title' live=$isLive headers=${referer.isNotBlank() || userAgent.isNotBlank()}")
     }
 
     fun stopLink() {
@@ -2020,6 +2031,14 @@ class CastPanelState(context: Context) {
         val next = speeds[((speeds.indexOfFirst { it == cur } + 1).coerceAtLeast(0)) % speeds.size]
         control.sendJson(WsProtocol.commandSpeed(next.toDouble()))
         Log.i(TAG, "control target=pi: speed $cur -> $next")
+    }
+
+    /** Set the TV playback speed directly (0.25x..4x; the Pi clamps the value). */
+    fun watchSetSpeed(speed: Float) {
+        val prev = _watchStatus.value?.speed ?: 1f
+        val clamped = speed.coerceIn(0.25f, 4f)
+        control.sendJson(WsProtocol.commandSpeed(clamped.toDouble()))
+        Log.i(TAG, "control target=pi: speed $prev -> $clamped")
     }
 
     fun watchToggleCaptions() {

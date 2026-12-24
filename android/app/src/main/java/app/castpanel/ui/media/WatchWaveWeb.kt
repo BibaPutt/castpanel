@@ -44,6 +44,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Cast
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Pause
@@ -78,13 +79,18 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import app.castpanel.ui.CastPanelState
 import app.castpanel.ui.LinkUiState
+import app.castpanel.ui.media.data.BackgroundSources
 import app.castpanel.ui.media.data.MediaRepository
 import app.castpanel.ui.media.data.StreamRipSource
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import org.json.JSONTokener
+import java.io.ByteArrayInputStream
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** The live WatchWave site — the same page the official WatchWave app loads. */
 const val WATCHWAVE_HOME = "https://watchwave.pro/"
@@ -173,6 +179,87 @@ private fun isWatchWaveHost(host: String): Boolean {
     return h == "watchwave.pro" || h.endsWith(".watchwave.pro")
 }
 
+/**
+ * Title identity from the title modal's detail request:
+ * `/api/public/tmdb/{movie|tv}/{id}` with `append_to_response` that includes
+ * `recommendations`. Hero/card prefetch calls (credits/images only) are ignored.
+ */
+fun parseDetailApiTitle(url: String): WatchWaveTitle? {
+    val host = hostOf(url)
+    if (!isWatchWaveHost(host)) return null
+    val path = url.substringAfter("://", "").substringAfter('/', "").substringBefore('?').substringBefore('#')
+    val segs = path.split('/').filter { it.isNotEmpty() }
+    if (segs.size != 5) return null
+    if (segs[0].lowercase() != "api" || segs[1].lowercase() != "public" || segs[2].lowercase() != "tmdb") return null
+    val type = segs[3].lowercase()
+    if (type != "movie" && type != "tv") return null
+    val id = segs[4]
+    if (id.isEmpty() || !id.all { it.isDigit() }) return null
+    val query = url.substringAfter('?', "").substringBefore('#')
+    if (!query.contains("append_to_response") || !query.contains("recommendations")) return null
+    val params = HashMap<String, String>()
+    for (part in query.split('&')) {
+        val i = part.indexOf('=')
+        if (i > 0) params[part.substring(0, i).lowercase()] = part.substring(i + 1)
+    }
+    val season = params["season"]?.toIntOrNull()?.takeIf { it > 0 } ?: 1
+    val episode = params["episode"]?.toIntOrNull()?.takeIf { it > 0 } ?: 1
+    return WatchWaveTitle(type, id, season, episode)
+}
+
+/** True for the VidRift embed hosts that WatchWave's players load in an iframe. */
+fun isVidriftHost(host: String): Boolean {
+    val h = host.lowercase()
+    return h == "embed.vidrift.net" || h == "embed.vidrift.in" ||
+        h.endsWith(".vidrift.net") || h.endsWith(".vidrift.in")
+}
+
+/** `/embed/{movie|tv}/{id}[/{season}/{episode}]` on a VidRift embed host. */
+fun parseEmbedTitle(url: String): WatchWaveTitle? {
+    val host = hostOf(url)
+    if (!isVidriftHost(host)) return null
+    val path = url.substringAfter("://", "").substringAfter('/', "").substringBefore('?').substringBefore('#')
+    val segs = path.split('/').filter { it.isNotEmpty() }
+    if (segs.size < 3 || segs[0].lowercase() != "embed") return null
+    val type = segs[1].lowercase()
+    if (type != "movie" && type != "tv") return null
+    val id = segs[2]
+    if (id.isEmpty() || !id.all { it.isDigit() }) return null
+    val season = segs.getOrNull(3)?.toIntOrNull()?.takeIf { it > 0 } ?: 1
+    val episode = segs.getOrNull(4)?.toIntOrNull()?.takeIf { it > 0 } ?: 1
+    return WatchWaveTitle(type, id, season, episode)
+}
+
+/**
+ * Which title the cast sheet should treat as open: the most recent signal wins
+ * (a `/title/` page URL, the title dialog's card/detail call, or its VidRift
+ * embed iframe). When two signals describe the same title the embed wins
+ * because it carries the season/episode actually playing.
+ */
+fun pickTitleRef(
+    urlRef: WatchWaveTitle?,
+    urlAt: Long,
+    embedRef: WatchWaveTitle?,
+    embedAt: Long,
+    detailRef: WatchWaveTitle?,
+    detailAt: Long,
+): WatchWaveTitle? {
+    if (embedRef != null && detailRef != null && embedRef.key == detailRef.key) return embedRef
+    var best: WatchWaveTitle? = null
+    var bestAt = Long.MIN_VALUE
+    for ((ref, at) in listOf(urlRef to urlAt, detailRef to detailAt, embedRef to embedAt)) {
+        if (ref != null && at > bestAt) {
+            best = ref
+            bestAt = at
+        }
+    }
+    return best
+}
+
+/** While the TV plays: block VidRift embed iframes and any media file/manifest load. */
+fun shouldBlockWhileTvOn(url: String): Boolean =
+    hostOf(url).contains("vidrift") || classifyMediaUrl(url) != null
+
 // --------------------------------------------------------------- JS snippets
 
 /**
@@ -195,14 +282,36 @@ private const val BACK_JS =
         "for(var i=expanded.length-1;i>=0;i--){if(expanded[i].getClientRects().length){expanded[i].click();return true;}}" +
         "return false;})()"
 
-/** Collects media URLs from the main frame's `<video>` tags + the page title as JSON. */
+/**
+ * Collects media URLs from the main frame's `<video>` tags, the page title and
+ * the open title dialog's card identity (`c`, from the card that was tapped).
+ */
 private const val DETECT_JS =
     "(function(){try{" +
         "var out=[];" +
         "document.querySelectorAll('video').forEach(function(v){var s=v.currentSrc||v.src||'';if(s&&s.indexOf('blob:')!==0)out.push({u:s,h:'video'});});" +
         "document.querySelectorAll('video source').forEach(function(v){var s=v.src||'';if(s&&s.indexOf('blob:')!==0)out.push({u:s,h:'video'});});" +
-        "return JSON.stringify({u:location.href,t:document.title,v:out});" +
-        "}catch(e){return JSON.stringify({u:'',t:'',v:[]});}})()"
+        // The title dialog is the visible [role=dialog][aria-modal] whose
+        // aria-label ends in " details" (the site sets "<name> details" or
+        // "Title details"). Only then does the remembered card count; a
+        // remembered card is forgotten once no title dialog is on screen.
+        "var c=null;var dlg=false;var an='';try{var ds=document.querySelectorAll('[role=\"dialog\"][aria-modal=\"true\"]');" +
+        "for(var i=0;i<ds.length;i++){var d=ds[i];if(!d.getClientRects().length)continue;" +
+        "var al=d.getAttribute('aria-label')||'';if(al.slice(-8)!==' details')continue;" +
+        "dlg=true;an=al.slice(0,-8).trim();if(an==='Title')an='';" +
+        "var k=window.__cpCardTitle;if(k&&k.type&&k.id){c={t:k.type,i:String(k.id)};}break;}" +
+        "if(!dlg)window.__cpCardTitle=null;}catch(e){}" +
+        "return JSON.stringify({u:location.href,t:document.title,v:out,c:c,d:dlg?1:0,a:an});" +
+        "}catch(e){return JSON.stringify({u:'',t:'',v:[],c:null,d:0,a:''});}})()"
+
+/** Validates a card identity read from the DOM ("movie"/"tv" + numeric TMDB id). */
+fun cardTitleRef(type: String?, id: String?): WatchWaveTitle? {
+    val t = type?.trim()?.lowercase().orEmpty()
+    if (t != "movie" && t != "tv") return null
+    val i = id?.trim().orEmpty()
+    if (i.isEmpty() || i.length > 12 || !i.all { it.isDigit() }) return null
+    return WatchWaveTitle(t, i)
+}
 
 /** Pauses + mutes whatever the main frame itself is playing (used before casting). */
 private const val PAUSE_MEDIA_JS =
@@ -214,13 +323,106 @@ private const val PAUSE_MEDIA_JS =
 private const val HOOKS_JS =
     "(function(){" +
         "if(window.__cpWatchWaveHooks)return;window.__cpWatchWaveHooks=true;" +
-        "var sync=function(e){try{var x=e&&e.target;if(x&&(x.tagName==='VIDEO'||x.tagName==='AUDIO'))Android.setMediaState(!x.paused&&!x.ended,x.tagName==='VIDEO');}catch(err){}};" +
+        // Every WatchWave card (home, search, listings, recommendations) carries
+        // its TMDB identity in data-media-* attributes. Remember the card that
+        // was tapped so the title dialog opened by it is known without relying
+        // on network calls (the site caches TMDB replies client-side). Search
+        // suggestions are plain buttons without ids: report their name/year so
+        // the app can look up the TMDB id itself.
+        "if(!window.__cpCardHook){window.__cpCardHook=true;" +
+        "var probe=function(e){try{" +
+        "var t0=e.target;if(!t0||!t0.closest)return;" +
+        "var el=t0.closest('[data-media-card][data-media-type][data-media-id]');" +
+        "if(el){var t=String(el.getAttribute('data-media-type')||'');var id=String(el.getAttribute('data-media-id')||'');" +
+        "if((t==='movie'||t==='tv')&&/^[0-9]+$/.test(id)){window.__cpCardTitle={type:t,id:id};" +
+        "if(window.Android&&Android.cardTitle)Android.cardTitle(t,id);}return;}" +
+        "var b=t0.closest('button,a');if(!b||b.closest('[role=\"dialog\"]'))return;" +
+        "var meta='';var title='';var ns=b.querySelectorAll('*');" +
+        "for(var i=0;i<ns.length;i++){var n=ns[i];if(n.children.length)continue;" +
+        "var s=(n.textContent||'').replace(/\\s+/g,' ').trim();if(!s)continue;" +
+        "if(!meta&&/^(?:(?:19|20)\\d{2}\\s+)?(?:Movie|Series|TV)(?:\\s*[\\u2022\\u00b7]\\s*(?:19|20)\\d{2})?$/.test(s)){meta=s;continue;}" +
+        "if(s.length<=140&&s.length>title.length)title=s;}" +
+        "if(!meta||!title)return;" +
+        "var ty=/Series|TV/.test(meta)?'tv':'movie';var ym=meta.match(/(?:19|20)\\d{2}/);" +
+        "var sg=window.__cpSug;if(sg&&sg.type===ty&&sg.title===title&&Date.now()-(sg.at||0)<1500)return;" +
+        "window.__cpSug={type:ty,title:title,at:Date.now()};window.__cpCardTitle=null;" +
+        "if(window.Android&&Android.suggestionTitle)Android.suggestionTitle(ty,title,ym?ym[0]:'');" +
+        "}catch(err){}};" +
+        "document.addEventListener('click',probe,true);" +
+        "document.addEventListener('mousedown',probe,true);}" +
+        "var sync=function(e){try{var x=e&&e.target;if(x&&(x.tagName==='VIDEO'||x.tagName==='AUDIO')){" +
+        // While the TV owns playback, any play that still slips through is
+        // stopped immediately (covers blob/MSE players the URL block misses).
+        "if(window.__cpTvBlocked&&e.type==='play'){try{x.pause();x.muted=true;}catch(err){}}" +
+        "Android.setMediaState(!x.paused&&!x.ended,x.tagName==='VIDEO');}}catch(err){}};" +
         "document.addEventListener('play',sync,true);" +
         "document.addEventListener('pause',sync,true);" +
         "document.addEventListener('ended',sync,true);" +
         "document.addEventListener('webkitfullscreenchange',function(){if(document.webkitFullscreenElement)Android.enterFullscreen();},true);" +
         "window.addEventListener('pagehide',function(){Android.exitFullscreen();});" +
         "})();"
+
+/**
+ * Injected after every page load: strips the site's Discord / promo clutter
+ * (invite popup, "Join our Discord" buttons + links, the community-servers
+ * modal, the seasonal snow overlay) without touching the catalog or players.
+ * The site's own "don't show the Discord invite again" flag is set too, and a
+ * MutationObserver re-applies on the SPA's later renders.
+ */
+private const val CLEAN_JS =
+    "(function(){" +
+        "if(window.__cpClean)return;window.__cpClean=true;" +
+        "try{localStorage.setItem('pf_discord_hide','1');sessionStorage.setItem('pf_discord_shown','1');}catch(e){}" +
+        "var css='[aria-labelledby=\"discord-invite-title\"]{display:none!important}'+" +
+        "'button[aria-label=\"Join our Discord\"],a[aria-label=\"Join our Discord\"]{display:none!important}'+" +
+        "'a[href*=\"discord.gg\"],a[href*=\"discord.com\"]{display:none!important}'+" +
+        "'.christmas-snow-layer{display:none!important}'+" +
+        "'[data-cp-hide=\"1\"]{display:none!important}';" +
+        "var st=document.getElementById('cp-clean-style');" +
+        "if(!st){st=document.createElement('style');st.id='cp-clean-style';st.textContent=css;(document.head||document.documentElement).appendChild(st);}" +
+        "var sweep=function(){" +
+        "var dialogs=document.querySelectorAll('[role=\"dialog\"]');" +
+        "for(var i=0;i<dialogs.length;i++){var d=dialogs[i];if(d.getAttribute('data-cp-hide')==='1')continue;" +
+        "var t=d.textContent||'';" +
+        "if(t.indexOf('Join our Discord')>=0||t.indexOf('Our community servers')>=0||t.indexOf('Join Discord')>=0){" +
+        "var c=d.querySelector('button[aria-label=\"Close\"],button[aria-label*=\"Close\" i]');" +
+        "d.setAttribute('data-cp-hide','1');if(c)try{c.click();}catch(e){}}}" +
+        "var nodes=document.querySelectorAll('button,a');" +
+        "for(var j=0;j<nodes.length;j++){var n=nodes[j];if(n.getAttribute('data-cp-hide')==='1')continue;" +
+        "var tx=(n.textContent||'').replace(/\\s+/g,' ').trim();var al=n.getAttribute('aria-label')||'';" +
+        "if((/^Join (our )?Discord$/i.test(tx)||/^Join (our )?Discord$/i.test(al)||/discord/i.test(al))&&tx.length<=24&&n.getClientRects().length)" +
+        "n.setAttribute('data-cp-hide','1');}};" +
+        "var queued=false;" +
+        "var run=function(){if(queued)return;queued=true;requestAnimationFrame(function(){queued=false;try{sweep();}catch(e){}});};" +
+        "try{new MutationObserver(run).observe(document.documentElement,{childList:true,subtree:true});}catch(e){}" +
+        "run();" +
+        "})();"
+
+/**
+ * App-scoped TV session: survives leaving Movies & TV (the browser composable
+ * is disposed on tab switch). Without it a fresh WebView on return would not
+ * know the TV still plays and the site's hero/preview would sound on the phone.
+ */
+private object TvSession {
+    val request = mutableStateOf<PlayRequest?>(null)
+}
+
+/**
+ * True when the Pi's link state is (or is about to be) the session we started.
+ * The Pi echoes the title we sent: "Name" or "Name · S1E2" for episodes.
+ */
+fun isOwnTvLink(linkState: LinkUiState, req: PlayRequest?): Boolean {
+    if (req == null) return false
+    return when (linkState) {
+        is LinkUiState.WaitingPiAck -> true
+        is LinkUiState.Playing -> {
+            val mine = req.title.title
+            val t = linkState.title
+            mine.isNotEmpty() && (t == mine || t.startsWith("$mine · "))
+        }
+        else -> false
+    }
+}
 
 // ------------------------------------------------------------------ sniffer
 
@@ -280,25 +482,51 @@ fun WatchWaveBrowser(
 
     var pageUrl by remember { mutableStateOf(WATCHWAVE_HOME) }
     var pageTitle by remember { mutableStateOf("WatchWave") }
+    // Name from the open title dialog's aria-label ("<name> details"): the
+    // page title stays "WatchWave" while a dialog is open over the home page.
+    var dialogName by remember { mutableStateOf("") }
     var loading by remember { mutableStateOf(true) }
     var loadError by remember { mutableStateOf(false) }
     var fullscreenView by remember { mutableStateOf<View?>(null) }
     var sheetOpen by remember { mutableStateOf(false) }
-    var titleRef by remember { mutableStateOf<WatchWaveTitle?>(null) }
+    // Title signals seen in the network: the page URL (refreshed from JS), the
+    // VidRift embed iframe, and the title modal's detail API call.
+    var urlRef by remember { mutableStateOf<WatchWaveTitle?>(null) }
+    var embedRef by remember { mutableStateOf<WatchWaveTitle?>(null) }
+    var detailRef by remember { mutableStateOf<WatchWaveTitle?>(null) }
+    var urlAt by remember { mutableStateOf(0L) }
+    var embedAt by remember { mutableStateOf(0L) }
+    var detailAt by remember { mutableStateOf(0L) }
+    var signalSeq by remember { mutableStateOf(0L) }
+    // Latest search-suggestion lookup: an older answer must not overwrite a
+    // title the user opened afterwards.
+    var suggestionSeq by remember { mutableStateOf(0L) }
+    val titleRef = pickTitleRef(urlRef, urlAt, embedRef, embedAt, detailRef, detailAt)
     var detected by remember { mutableStateOf(listOf<DetectedStream>()) }
     var ripLoading by remember { mutableStateOf(false) }
     var rip by remember { mutableStateOf<StreamRipSource.Resolution?>(null) }
     var ripKey by remember { mutableStateOf("") }
     var ripTick by remember { mutableStateOf(0) }
+    // Background sources (Flickola / Harbour) for the title open on WatchWave
+    // (reached with the site's own search or any card/detail page).
+    var bgLoading by remember { mutableStateOf(false) }
+    var flickola by remember { mutableStateOf<BackgroundSources.FlickolaResult?>(null) }
+    var harbour by remember { mutableStateOf<BackgroundSources.HarbourResult?>(null) }
+    var bgKey by remember { mutableStateOf("") }
+    var bgTick by remember { mutableStateOf(0) }
     var playback by remember { mutableStateOf<PlayRequest?>(null) }
     var requestSeq by remember { mutableStateOf(0L) }
-    // The stream last handed to the TV. Kept after the remote is closed so the
-    // TV session's controls can be re-opened without restarting the stream.
-    var tvRequest by remember { mutableStateOf<PlayRequest?>(null) }
+    // The stream last handed to the TV. App-scoped (TvSession) and kept after
+    // the remote is closed or another tab is opened, so the TV session's
+    // controls can be re-opened and the phone stays silent throughout.
+    var tvRequest by TvSession.request
     val linkState by state.linkState.collectAsState()
     val watchStatus by state.watchStatus.collectAsState()
-    val tvOn = tvRequest != null &&
-        (linkState is LinkUiState.Playing || linkState is LinkUiState.WaitingPiAck)
+    val tvOn = isOwnTvLink(linkState, tvRequest)
+    // Set while the TV is playing from here: shouldInterceptRequest blocks
+    // VidRift embeds and media loads so the phone's WebView stays silent.
+    // Seeded from tvOn so a fresh WebView is blocked from its very first load.
+    val tvOnBlock = remember { AtomicBoolean(tvOn) }
 
     val fullscreenCb = remember { arrayOfNulls<WebChromeClient.CustomViewCallback>(1) }
 
@@ -328,7 +556,43 @@ fun WatchWaveBrowser(
             // embedded players / logins treat it like a mobile Chrome browser.
             settings.userAgentString = settings.userAgentString.replace("; wv)", ")").replace(" Version/4.0", "")
             addJavascriptInterface(
-                PageBridge { handler.post { fullscreenCb[0]?.onCustomViewHidden() } },
+                PageBridge(
+                    onExitFullscreen = { handler.post { fullscreenCb[0]?.onCustomViewHidden() } },
+                    onCardTitle = { type, id ->
+                        // A card was tapped: it opens a title dialog for this
+                        // title, so the sheet can follow it right away even
+                        // when the site answers from its cache (no network).
+                        handler.post {
+                            suggestionSeq += 1
+                            cardTitleRef(type, id)?.let { ref ->
+                                if (detailRef?.key != ref.key) {
+                                    signalSeq += 1
+                                    detailRef = ref
+                                    detailAt = signalSeq
+                                }
+                            }
+                        }
+                    },
+                    onSuggestionTitle = { type, title, year ->
+                        // A search suggestion was tapped: rows have no ids, so
+                        // resolve the TMDB id from WatchWave's own search.
+                        handler.post {
+                            suggestionSeq += 1
+                            val mine = suggestionSeq
+                            scope.launch {
+                                val hit = withContext(Dispatchers.IO) {
+                                    BackgroundSources.searchTitle(type, title, year)
+                                } ?: return@launch
+                                if (mine != suggestionSeq) return@launch
+                                cardTitleRef(hit.type, hit.id)?.let { ref ->
+                                    signalSeq += 1
+                                    detailRef = ref
+                                    detailAt = signalSeq
+                                }
+                            }
+                        }
+                    },
+                ),
                 "Android",
             )
             webChromeClient = object : WebChromeClient() {
@@ -372,7 +636,30 @@ fun WatchWaveBrowser(
                 }
 
                 override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
-                    if (request != null) {
+                    val url = request?.url?.toString()
+                    if (request != null && url != null) {
+                        // TV owns playback right now: never let the site's embed
+                        // iframe or media load (and start audio) on the phone.
+                        if (tvOnBlock.get() && shouldBlockWhileTvOn(url)) {
+                            return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                        }
+                        // Which title is the site opening? The title modal's
+                        // detail call or its VidRift embed iframe (runs on an IO
+                        // thread: post the state write to the main thread).
+                        val detail = parseDetailApiTitle(url)
+                        val embed = if (detail == null) parseEmbedTitle(url) else null
+                        if (detail != null || embed != null) {
+                            handler.post {
+                                signalSeq += 1
+                                if (embed != null) {
+                                    embedRef = embed
+                                    embedAt = signalSeq
+                                } else if (detail != null) {
+                                    detailRef = detail
+                                    detailAt = signalSeq
+                                }
+                            }
+                        }
                         // Sniff media URLs in the background; never block the request.
                         runCatching { sniffRequest(request)?.let { sniffer.offer(it) } }
                     }
@@ -394,6 +681,13 @@ fun WatchWaveBrowser(
                 override fun onPageFinished(view: WebView?, url: String?) {
                     loading = false
                     view?.evaluateJavascript(HOOKS_JS, null)
+                    view?.evaluateJavascript(CLEAN_JS, null)
+                    // The page reloads while the TV owns playback: tell the new
+                    // document so it pauses/mutes anything that tries to start.
+                    view?.evaluateJavascript(
+                        "window.__cpTvBlocked=" + tvOnBlock.get() + ";" + PAUSE_MEDIA_JS,
+                        null,
+                    )
                 }
 
                 override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
@@ -424,6 +718,28 @@ fun WatchWaveBrowser(
             // so take the live URL from JS — that's what tells us the open title.
             val here = obj.optString("u")
             if (here.isNotBlank() && isWatchWaveHost(hostOf(here)) && here != pageUrl) pageUrl = here
+            // Title dialog open in the DOM: its card gives type + TMDB id even
+            // when the site served the detail from its cache (no API call).
+            val titleDialogOpen = obj.optInt("d", 0) == 1
+            dialogName = if (titleDialogOpen) obj.optString("a").trim() else ""
+            obj.optJSONObject("c")?.let { c ->
+                cardTitleRef(c.optString("t"), c.optString("i"))?.let { card ->
+                    if (detailRef?.key != card.key || detailAt == 0L) {
+                        signalSeq += 1
+                        detailRef = card
+                        detailAt = signalSeq
+                    }
+                }
+            }
+            // Dialog closed and not on a /title/ page: nothing is open, so
+            // forget the dialog signal (the sheet shows the hint again).
+            if (!titleDialogOpen && detailRef != null) {
+                val onTitlePage = parseWatchWaveTitle(here.ifBlank { pageUrl }) != null
+                if (!onTitlePage) {
+                    detailRef = null
+                    detailAt = 0L
+                }
+            }
             val referer = here.ifBlank { pageUrl }
             val arr = obj.optJSONArray("v") ?: return@evaluateJavascript
             for (i in 0 until arr.length()) {
@@ -434,11 +750,37 @@ fun WatchWaveBrowser(
         }
     }
 
-    // A different title (SPA navigation) starts with a clean detected list.
-    var lastTitleKey by remember { mutableStateOf("") }
+    // Page URL signal. SPA routes (history.pushState) don't fire
+    // doUpdateVisitedHistory, so refreshFromPage() also feeds pageUrl from JS.
+    var lastUrlKey by remember { mutableStateOf("") }
     LaunchedEffect(pageUrl) {
         val ref = parseWatchWaveTitle(pageUrl)
         val keyNow = ref?.key ?: ""
+        if (keyNow != lastUrlKey) {
+            if (lastUrlKey.isNotEmpty()) {
+                // Left a /title/ URL (home, search, another title): forget the
+                // embed/detail signals that described the previous title.
+                embedRef = null
+                detailRef = null
+                embedAt = 0L
+                detailAt = 0L
+            }
+            lastUrlKey = keyNow
+        }
+        if (ref != null && ref != urlRef) {
+            signalSeq += 1
+            urlAt = signalSeq
+        } else if (ref == null) {
+            urlAt = 0L
+        }
+        urlRef = ref
+    }
+
+    // A different title (page URL, title overlay, or embed iframe) starts with
+    // a clean detected list and fresh StreamRip / background results.
+    var lastTitleKey by remember { mutableStateOf("") }
+    LaunchedEffect(titleRef?.key) {
+        val keyNow = titleRef?.key ?: ""
         if (keyNow != lastTitleKey) {
             lastTitleKey = keyNow
             sniffer.clear()
@@ -446,17 +788,21 @@ fun WatchWaveBrowser(
             rip = null
             ripKey = ""
             ripTick = 0
+            bgLoading = false
+            flickola = null
+            harbour = null
+            bgKey = ""
+            bgTick = 0
         }
-        titleRef = ref
     }
 
     // Opening the sheet: rescan the page; on a title page fetch StreamRip files.
-    // Keyed on the title key too: the URL arrives a moment later from refreshFromPage().
-    LaunchedEffect(sheetOpen, ripTick, titleRef?.key) {
+    // Keyed on the title too: the URL/embed arrives a moment later.
+    LaunchedEffect(sheetOpen, ripTick, titleRef) {
         if (!sheetOpen) return@LaunchedEffect
         refreshFromPage()
         val ref = titleRef ?: return@LaunchedEffect
-        val want = "${ref.key}#$ripTick"
+        val want = "${ref.key}:${ref.season}:${ref.episode}#$ripTick"
         if (ripKey == want && rip != null) return@LaunchedEffect
         ripLoading = true
         val res = withContext(Dispatchers.IO) {
@@ -467,32 +813,49 @@ fun WatchWaveBrowser(
         ripLoading = false
     }
 
+    // Background sources for the open title: Flickola (VidRift embed HLS) and
+    // Harbour (Torrentio direct links), fetched in parallel while the sheet is open.
+    LaunchedEffect(sheetOpen, bgTick, titleRef) {
+        if (!sheetOpen) return@LaunchedEffect
+        val ref = titleRef ?: return@LaunchedEffect
+        val want = "${ref.key}:${ref.season}:${ref.episode}#$bgTick"
+        if (bgKey == want && flickola != null && harbour != null) return@LaunchedEffect
+        bgLoading = true
+        val season = if (ref.isTv) ref.season else null
+        val episode = if (ref.isTv) ref.episode else null
+        val (f, h) = coroutineScope {
+            val a = async { BackgroundSources.resolveFlickola(ref.type, ref.id, season, episode) }
+            val b = async { BackgroundSources.resolveHarbour(ref.type, ref.id, season, episode) }
+            a.await() to b.await()
+        }
+        flickola = f
+        harbour = h
+        bgKey = want
+        bgLoading = false
+    }
+
     /** Stop whatever the site's own player is doing on the phone before casting. */
     fun pausePageMedia() {
         runCatching { webView.evaluateJavascript(PAUSE_MEDIA_JS, null) }
     }
 
-    fun playSource(source: StreamSource, displayTitle: String, mode: PlayMode, season: Int?, episode: Int?) {
+    /** Every row in the cast sheet plays on the TV (single action). */
+    fun playSource(source: StreamSource, displayTitle: String, season: Int?, episode: Int?) {
         val ref = titleRef
         val kind = if (season != null) MediaKind.Series else MediaKind.Movie
         val key = ref?.key ?: "watchwave:${displayTitle.lowercase().replace(' ', '-')}"
         pausePageMedia()
-        if (mode == PlayMode.Phone && tvOn) {
-            // Phone takes over: stop the TV so both never play at once.
-            state.stopLink()
-            tvRequest = null
-        }
         requestSeq += 1
         val request = PlayRequest(
             title = MediaTitle(key = key, kind = kind, title = displayTitle.ifBlank { "WatchWave" }),
             source = source,
             season = season,
             episode = episode,
-            mode = mode,
+            mode = PlayMode.Tv,
             requestId = requestSeq,
         )
+        tvRequest = request
         playback = request
-        if (mode == PlayMode.Tv) tvRequest = request
         sheetOpen = false
     }
 
@@ -518,15 +881,46 @@ fun WatchWaveBrowser(
         }
     }
 
-    // While a native player or the TV remote covers the page — or while the TV
-    // is still playing from here — pause the WebView itself. The site plays in
-    // a cross-origin embed iframe, so pausing it is the only way to keep the
-    // phone silent behind TV playback.
-    LaunchedEffect(playback != null, tvOn) {
-        if (playback != null || tvOn) {
+    // While the TV is playing from here: silence the phone for real. The site
+    // plays inside a cross-origin embed iframe that page JS cannot pause, so
+    // block further embed/media loads and reload the page — that tears the
+    // iframe + its audio down (the SPA returns to its home view; the title
+    // overlay closes and the detected list is kept). On a fresh entry (another
+    // tab was open while the TV played) the block is already on from the first
+    // load, so no reload is needed.
+    LaunchedEffect(tvOn) {
+        if (tvOn) {
+            val wasBlocked = tvOnBlock.getAndSet(true)
+            if (!wasBlocked) {
+                pausePageMedia()
+                runCatching { webView.reload() }
+            }
+            runCatching { webView.evaluateJavascript("window.__cpTvBlocked=true;$PAUSE_MEDIA_JS", null) }
+        } else {
+            tvOnBlock.set(false)
+            runCatching { webView.evaluateJavascript("window.__cpTvBlocked=false;", null) }
+            if (playback == null) runCatching { webView.onResume() }
+        }
+    }
+
+    // The TV session belongs to the app, not to this screen: once the Pi is no
+    // longer playing our stream (stopped on the TV, another source cast there,
+    // or the link failed), forget it so the page is released and the
+    // "On TV now" bar disappears.
+    LaunchedEffect(linkState, playback == null) {
+        val req = tvRequest
+        if (playback == null && req != null && !isOwnTvLink(linkState, req)) {
+            tvRequest = null
+        }
+    }
+
+    // While a native player or the TV remote covers the page, pause the WebView
+    // itself so nothing behind it keeps running.
+    LaunchedEffect(playback != null) {
+        if (playback != null) {
             pausePageMedia()
             runCatching { webView.onPause() }
-        } else {
+        } else if (!tvOn) {
             runCatching { webView.onResume() }
         }
     }
@@ -675,9 +1069,32 @@ fun WatchWaveBrowser(
             ) {
                 Icon(
                     imageVector = Icons.Filled.Cast,
-                    contentDescription = "Play on phone or TV",
+                    contentDescription = "Play on TV",
                     tint = WwText,
                     modifier = Modifier.size(26.dp),
+                )
+            }
+        }
+
+        // Visible back button (top-left) over the site.
+        if (playback == null && fullscreenView == null && !sheetOpen && !loadError) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .statusBarsPadding()
+                    .padding(start = 12.dp, top = 10.dp)
+                    .size(42.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xCC141414))
+                    .border(1.dp, WwBorder, CircleShape)
+                    .clickable { onBack() },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                    contentDescription = "Back",
+                    tint = WwText,
+                    modifier = Modifier.size(22.dp),
                 )
             }
         }
@@ -687,21 +1104,42 @@ fun WatchWaveBrowser(
             CastSheet(
                 detected = detected,
                 titleRef = ref,
-                pageTitle = pageTitle,
+                pageTitle = dialogName.ifBlank { pageTitle },
                 rip = rip,
                 ripLoading = ripLoading,
+                bgLoading = bgLoading,
+                flickola = flickola,
+                harbour = harbour,
                 onRescan = {
                     refreshFromPage()
-                    if (ref != null) ripTick += 1
+                    if (ref != null) {
+                        ripTick += 1
+                        bgTick += 1
+                    }
                 },
-                onPlayDetected = { d, mode ->
-                    playSource(detectedToSource(d), pageTitle, mode, null, null)
+                onPlayDetected = { d ->
+                    playSource(detectedToSource(d), dialogName.ifBlank { pageTitle }, null, null)
                 },
-                onPlayFile = { f, mode ->
+                onPlayFile = { f ->
                     playSource(
                         fileToSource(f),
-                        pageTitle,
-                        mode,
+                        dialogName.ifBlank { pageTitle },
+                        if (ref?.isTv == true) ref.season else null,
+                        if (ref?.isTv == true) ref.episode else null,
+                    )
+                },
+                onPlayFlickola = { f ->
+                    playSource(
+                        flickolaToSource(f),
+                        dialogName.ifBlank { pageTitle },
+                        if (ref?.isTv == true) ref.season else null,
+                        if (ref?.isTv == true) ref.episode else null,
+                    )
+                },
+                onPlayHarbour = { h ->
+                    playSource(
+                        harbourToSource(h),
+                        dialogName.ifBlank { pageTitle },
                         if (ref?.isTv == true) ref.season else null,
                         if (ref?.isTv == true) ref.episode else null,
                     )
@@ -740,9 +1178,22 @@ fun WatchWaveBrowser(
  * Exposed to page JS as `Android`; keeps the site's own hooks from throwing.
  * (Fullscreen itself is handled natively by WebChromeClient.onShowCustomView.)
  */
-private class PageBridge(private val onExitFullscreen: () -> Unit) {
+private class PageBridge(
+    private val onExitFullscreen: () -> Unit,
+    private val onCardTitle: (String, String) -> Unit,
+    private val onSuggestionTitle: (String, String, String) -> Unit,
+) {
     @JavascriptInterface
     fun enterFullscreen() = Unit
+
+    /** A WatchWave card was tapped: its type ("movie"/"tv") and TMDB id. */
+    @JavascriptInterface
+    fun cardTitle(type: String?, id: String?) = onCardTitle(type.orEmpty(), id.orEmpty())
+
+    /** A search suggestion (no TMDB id in the DOM) was tapped: type, name, year. */
+    @JavascriptInterface
+    fun suggestionTitle(type: String?, title: String?, year: String?) =
+        onSuggestionTitle(type.orEmpty(), title.orEmpty(), year.orEmpty())
 
     @JavascriptInterface
     fun exitFullscreen() = onExitFullscreen()
@@ -782,9 +1233,14 @@ private fun CastSheet(
     pageTitle: String,
     rip: StreamRipSource.Resolution?,
     ripLoading: Boolean,
+    bgLoading: Boolean,
+    flickola: BackgroundSources.FlickolaResult?,
+    harbour: BackgroundSources.HarbourResult?,
     onRescan: () -> Unit,
-    onPlayDetected: (DetectedStream, PlayMode) -> Unit,
-    onPlayFile: (StreamRipSource.File, PlayMode) -> Unit,
+    onPlayDetected: (DetectedStream) -> Unit,
+    onPlayFile: (StreamRipSource.File) -> Unit,
+    onPlayFlickola: (BackgroundSources.FlickolaResult) -> Unit,
+    onPlayHarbour: (BackgroundSources.HarbourStream) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val scrimInteraction = remember { MutableInteractionSource() }
@@ -812,7 +1268,7 @@ private fun CastSheet(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Play on phone or TV",
+                        text = "Play on TV",
                         color = WwText,
                         fontSize = 17.sp,
                         fontWeight = FontWeight.Bold,
@@ -876,8 +1332,7 @@ private fun CastSheet(
                                 val r = hostOf(d.referer)
                                 if (r.isNotBlank() && r != hostOf(d.url)) append(" · referer $r")
                             },
-                            onPhone = { onPlayDetected(d, PlayMode.Phone) },
-                            onTv = { onPlayDetected(d, PlayMode.Tv) },
+                            onTv = { onPlayDetected(d) },
                         )
                     }
                 }
@@ -927,9 +1382,73 @@ private fun CastSheet(
                             CastRow(
                                 name = f.label.ifBlank { f.quality },
                                 subtitle = "StreamRip · ${f.kind.uppercase()} file",
-                                onPhone = { onPlayFile(f, PlayMode.Phone) },
-                                onTv = { onPlayFile(f, PlayMode.Tv) },
+                                onTv = { onPlayFile(f) },
                             )
+                        }
+                    }
+                }
+
+                // ---- Background sources (Flickola / Harbour) for the title
+                // open on WatchWave (found with the site's own search / cards).
+                if (titleRef == null) {
+                    BgNote("Open a movie or show on WatchWave (its search lists every title) to check Flickola and Harbour for it.")
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(top = 14.dp, bottom = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "BACKGROUND SOURCES",
+                            color = WwMuted,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 0.6.sp,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    val f = flickola
+                    val h = harbour
+                    when {
+                        bgLoading -> Row(
+                            modifier = Modifier.padding(vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            CircularProgressIndicator(color = WwAccent, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(10.dp))
+                            Text("Checking Flickola & Harbour…", color = WwMuted, fontSize = 12.sp)
+                        }
+
+                        f == null && h == null -> BgNote("No background result yet — tap Rescan.")
+
+                        else -> {
+                            if (f != null) {
+                                if (f.url.isNotBlank()) {
+                                    CastRow(
+                                        name = "Flickola",
+                                        subtitle = listOf("VidRift HLS", hostOf(f.url)).filter { it.isNotBlank() }.joinToString(" · "),
+                                        onTv = { onPlayFlickola(f) },
+                                    )
+                                } else {
+                                    BgNote(f.error ?: "Flickola has no video link for this title right now.")
+                                }
+                            }
+                            if (h != null) {
+                                when {
+                                    h.playable.isNotEmpty() -> h.playable.forEach { s ->
+                                        CastRow(
+                                            name = listOf("Harbour", s.quality).filter { it.isNotBlank() }.joinToString(" · "),
+                                            subtitle = listOf("Torrentio", s.kind, s.name).filter { it.isNotBlank() }.joinToString(" · "),
+                                            onTv = { onPlayHarbour(s) },
+                                        )
+                                    }
+
+                                    h.torrentOnly > 0 -> BgNote(
+                                        "Harbour: found ${h.torrentOnly} torrent-only results — torrents can't play directly on the TV.",
+                                    )
+
+                                    else -> BgNote(h.error ?: "Harbour has no direct links for this title right now.")
+                                }
+                            }
                         }
                     }
                 }
@@ -939,10 +1458,20 @@ private fun CastSheet(
 }
 
 @Composable
+private fun BgNote(text: String) {
+    Text(
+        text = text,
+        color = WwMuted,
+        fontSize = 12.sp,
+        lineHeight = 17.sp,
+        modifier = Modifier.padding(vertical = 6.dp),
+    )
+}
+
+@Composable
 private fun CastRow(
     name: String,
     subtitle: String,
-    onPhone: () -> Unit,
     onTv: () -> Unit,
 ) {
     Row(
@@ -966,9 +1495,7 @@ private fun CastRow(
                 overflow = TextOverflow.Ellipsis,
             )
         }
-        CastActionChip(icon = Icons.Filled.PlayArrow, label = "Phone", filled = false, onClick = onPhone)
-        Spacer(Modifier.width(6.dp))
-        CastActionChip(icon = Icons.Filled.Tv, label = "TV", filled = true, onClick = onTv)
+        CastActionChip(icon = Icons.Filled.Tv, label = "Play on TV", filled = true, onClick = onTv)
     }
 }
 
@@ -1012,4 +1539,29 @@ fun fileToSource(f: StreamRipSource.File): StreamSource = StreamSource(
     subtitle = listOf(f.language, f.size, f.kind.uppercase()).filter { it.isNotBlank() }.joinToString(" · "),
     embedUrl = f.url,
     directUrl = f.url,
+)
+
+/**
+ * Flickola HLS from the VidRift embed. The CDN 404s headerless requests and
+ * 403s non-browser UAs, so the TV must send the embed Referer + a browser UA.
+ */
+fun flickolaToSource(f: BackgroundSources.FlickolaResult): StreamSource = StreamSource(
+    id = "flickola:${f.url.hashCode()}",
+    name = "Flickola · VidRift HLS",
+    subtitle = hostOf(f.url),
+    embedUrl = f.url,
+    directUrl = f.url,
+    headers = linkedMapOf(
+        "Referer" to BackgroundSources.EMBED_REFERER,
+        "User-Agent" to BackgroundSources.UA,
+    ),
+)
+
+/** Harbour direct link from Torrentio (only direct http(s) links reach the TV). */
+fun harbourToSource(h: BackgroundSources.HarbourStream): StreamSource = StreamSource(
+    id = "harbour:${h.url.hashCode()}",
+    name = listOf("Harbour", "Torrentio", h.quality).filter { it.isNotBlank() }.joinToString(" · "),
+    subtitle = h.kind,
+    embedUrl = h.url,
+    directUrl = h.url,
 )

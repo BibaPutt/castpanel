@@ -532,7 +532,7 @@ fun HomeScreen(
                     onSkipBack = { state.watchSeekRel(-10.0) },
                     onSkipForward = { state.watchSeekRel(10.0) },
                     onSeekTo = state::watchSeekTo,
-                    onCycleSpeed = state::watchCycleSpeed,
+                    onSelectSpeed = state::watchSetSpeed,
                     onSelectCaption = state::watchSelectCaption,
                     onSelectAudio = state::watchSelectAudio,
                     onVolume = state::watchSetVolume,
