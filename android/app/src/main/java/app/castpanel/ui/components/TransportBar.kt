@@ -35,6 +35,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import app.castpanel.ui.PiNow
 import app.castpanel.ui.WatchStatusUi
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -122,48 +123,88 @@ fun WatchTransportBar(
     var volume by remember { mutableStateOf(100f) }
     val dur = status?.durationSec?.toFloat() ?: 0f
     val posShown = scrubbing ?: (status?.positionSec?.toFloat() ?: 0f)
+    val kind = status?.kind ?: PiNow.KIND_LINK
+    val isLive = status?.isLive == true || kind == PiNow.KIND_IPTV
+    // Multi-phone sync: seek only when the Pi says the stream is seekable.
+    // Live TV, screen mirror, music cast and ambient never get a seek bar.
+    val canSeek = enabled && status?.canSeek == true && !isLive && dur > 0f
+    val canSpeed = enabled && status?.canSpeed == true &&
+        (kind == PiNow.KIND_LINK || kind == PiNow.KIND_YOUTUBE)
+    val showTracks = enabled &&
+        (kind == PiNow.KIND_LINK || kind == PiNow.KIND_YOUTUBE || kind == PiNow.KIND_IPTV)
+    val canPause = enabled && status?.canPause != false
     Column(
         modifier = modifier.fillMaxWidth().alpha(if (enabled) 1f else 0.35f),
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Text(
-                text = fmtWatchSec(posShown.toDouble()),
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurface,
-            )
-            Text(
-                text = fmtWatchSec(dur.toDouble()),
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+        if (isLive) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "LIVE",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.error,
+                )
+                if (status?.title?.isNotBlank() == true) {
+                    Text(
+                        text = status.title,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f).padding(start = 12.dp),
+                    )
+                }
+            }
+        } else if (status?.positionSec != null || dur > 0f) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = fmtWatchSec(posShown.toDouble()),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                    text = if (dur > 0f) fmtWatchSec(dur.toDouble()) else "",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        if (canSeek) {
+            Slider(
+                value = posShown.coerceIn(0f, dur),
+                onValueChange = { scrubbing = it },
+                onValueChangeFinished = {
+                    scrubbing?.let { onSeekTo(it.toDouble()) }
+                    scrubbing = null
+                },
+                valueRange = 0f..dur,
+                enabled = true,
             )
         }
-        Slider(
-            value = posShown.coerceIn(0f, if (dur > 0f) dur else 1f),
-            onValueChange = { scrubbing = it },
-            onValueChangeFinished = {
-                scrubbing?.let { onSeekTo(it.toDouble()) }
-                scrubbing = null
-            },
-            valueRange = 0f..(if (dur > 0f) dur else 1f),
-            enabled = enabled,
-        )
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceEvenly,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            TransportGlyph(Icons.Filled.Replay10, "Back 10 seconds", 42.dp, onSkipBack, enabled)
+            if (canSeek) {
+                TransportGlyph(Icons.Filled.Replay10, "Back 10 seconds", 42.dp, onSkipBack, enabled)
+            }
             TransportGlyph(
                 imageVector = if (status?.paused == false) Icons.Filled.Pause else Icons.Filled.PlayArrow,
                 description = if (status?.paused == false) "Pause" else "Play",
                 size = 72.dp,
                 onClick = onPlayPause,
-                enabled = enabled,
+                enabled = canPause,
             )
-            TransportGlyph(Icons.Filled.Forward10, "Forward 10 seconds", 42.dp, onSkipForward, enabled)
+            if (canSeek) {
+                TransportGlyph(Icons.Filled.Forward10, "Forward 10 seconds", 42.dp, onSkipForward, enabled)
+            }
         }
         val subTracks = status?.subtitles.orEmpty()
         val audioTracks = status?.audioTracks.orEmpty()
@@ -180,55 +221,63 @@ fun WatchTransportBar(
             subTracks.forEach { add(it.id to it.label) }
         }
         val audioOptions = audioTracks.map { it.id to it.label }
-        FlowRow(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
-            horizontalArrangement = Arrangement.SpaceEvenly,
-            verticalArrangement = Arrangement.Center,
-        ) {
-            WatchSpeedDropdown(
-                speed = status?.speed ?: 1f,
-                enabled = enabled,
-                onPick = onSelectSpeed,
-            )
-            TrackDropdown(
-                title = "Captions",
-                value = captionValue,
-                active = status?.sid != null,
-                enabled = enabled,
-                options = captionOptions,
-                currentId = status?.sid ?: -1,
-                emptyNote = if (subTracks.isEmpty()) "No captions offered by this stream" else null,
-                onPick = { id -> onSelectCaption(if (id < 0) null else id) },
-            )
-            TrackDropdown(
-                title = "Audio",
-                value = selectedAudio?.label ?: "Default",
-                active = selectedAudio != null,
-                enabled = enabled,
-                options = audioOptions,
-                currentId = selectedAudio?.id,
-                emptyNote = if (audioTracks.isEmpty()) "No selectable audio tracks" else null,
-                onPick = { id -> if (id > 0) onSelectAudio(id) },
-            )
+        if (canSpeed || showTracks) {
+            FlowRow(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalArrangement = Arrangement.Center,
+            ) {
+                if (canSpeed) {
+                    WatchSpeedDropdown(
+                        speed = status?.speed ?: 1f,
+                        enabled = canSpeed,
+                        onPick = onSelectSpeed,
+                    )
+                }
+                if (showTracks) {
+                    TrackDropdown(
+                        title = "Captions",
+                        value = captionValue,
+                        active = status?.sid != null,
+                        enabled = enabled,
+                        options = captionOptions,
+                        currentId = status?.sid ?: -1,
+                        emptyNote = if (subTracks.isEmpty()) "No captions offered by this stream" else null,
+                        onPick = { id -> onSelectCaption(if (id < 0) null else id) },
+                    )
+                    TrackDropdown(
+                        title = "Audio",
+                        value = selectedAudio?.label ?: "Default",
+                        active = selectedAudio != null,
+                        enabled = enabled,
+                        options = audioOptions,
+                        currentId = selectedAudio?.id,
+                        emptyNote = if (audioTracks.isEmpty()) "No selectable audio tracks" else null,
+                        onPick = { id -> if (id > 0) onSelectAudio(id) },
+                    )
+                }
+            }
         }
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Icon(
-                imageVector = Icons.Filled.VolumeUp,
-                contentDescription = "TV volume",
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(20.dp),
-            )
-            Slider(
-                value = volume,
-                onValueChange = { volume = it },
-                onValueChangeFinished = { onVolume(volume.toInt()) },
-                valueRange = 0f..100f,
-                enabled = enabled,
-                modifier = Modifier.weight(1f).padding(start = 8.dp),
-            )
+        if (status?.canVolume != false) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.VolumeUp,
+                    contentDescription = "TV volume",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp),
+                )
+                Slider(
+                    value = volume,
+                    onValueChange = { volume = it },
+                    onValueChangeFinished = { onVolume(volume.toInt()) },
+                    valueRange = 0f..100f,
+                    enabled = enabled,
+                    modifier = Modifier.weight(1f).padding(start = 8.dp),
+                )
+            }
         }
     }
 }

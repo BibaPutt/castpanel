@@ -68,6 +68,7 @@ import app.castpanel.capture.VideoCaptureState
 import app.castpanel.net.ControlStatus
 import app.castpanel.ui.CastPanelState
 import app.castpanel.ui.LinkUiState
+import app.castpanel.ui.PiNow
 import app.castpanel.ui.components.ArtworkBackdrop
 import app.castpanel.ui.components.CastLaneUi
 import app.castpanel.ui.components.EmptyState
@@ -131,6 +132,7 @@ fun HomeScreen(
     val linkIsWeb by state.linkIsWeb.collectAsState()
     val controlTarget by state.controlTarget.collectAsState()
     val watchStatus by state.watchStatus.collectAsState()
+    val piNow by state.piNow.collectAsState()
     val videoStatsOverlay by state.videoStatsOverlay.collectAsState()
     val sharedLink by state.sharedLink.collectAsState()
     val artwork by state.artwork.collectAsState()
@@ -308,16 +310,24 @@ fun HomeScreen(
     val connected = controlStatus == ControlStatus.Connected
     val linkStateNow = linkState
     val linkPlaying = linkStateNow is LinkUiState.Playing
-    // Header shows the TV player when the Pi owns the transport bar.
+    val tvKind = piNow?.kind ?: watchStatus?.kind ?: ""
+    // Header shows the TV player when the Pi owns the transport bar
+    // (from any phone, not only the one that cast).
     val tvTitle = if (controlTarget == ControlTarget.Pi) {
-        watchStatus?.title?.ifBlank { null }
+        watchStatus?.title?.ifBlank { null } ?: piNow?.title?.ifBlank { null }
     } else null
     val headerTitle = tvTitle
         ?: nowPlaying.title.ifBlank {
             if (linkStateNow is LinkUiState.Playing) linkStateNow.title else ""
         }
     val headerSubtitle = when {
-        tvTitle != null -> "Playing on TV"
+        tvTitle != null -> when (tvKind) {
+            PiNow.KIND_AUDIO -> "Music on TV"
+            PiNow.KIND_CAST -> "Casting to TV"
+            PiNow.KIND_AMBIENT -> "Ambient photos"
+            PiNow.KIND_IPTV -> "Live TV"
+            else -> "Playing on TV"
+        }
         nowPlaying.artist.isNotBlank() -> nowPlaying.artist
         nowPlaying.appLabel.isNotBlank() -> nowPlaying.appLabel
         linkPlaying -> "TV player"
@@ -526,24 +536,45 @@ fun HomeScreen(
             // bar from Pi watch.status; mirror LIVE -> disabled bar;
             // otherwise the phone source bar (unchanged).
             if (controlTarget == ControlTarget.Pi) {
-                WatchTransportBar(
-                    status = watchStatus,
-                    onPlayPause = state::watchTogglePlay,
-                    onSkipBack = { state.watchSeekRel(-10.0) },
-                    onSkipForward = { state.watchSeekRel(10.0) },
-                    onSeekTo = state::watchSeekTo,
-                    onSelectSpeed = state::watchSetSpeed,
-                    onSelectCaption = state::watchSelectCaption,
-                    onSelectAudio = state::watchSelectAudio,
-                    onVolume = state::watchSetVolume,
-                )
-                Spacer(Modifier.height(2.dp))
-                Text(
-                    text = if (watchStatus == null) "Syncing with the TV player…"
-                    else "Controlling the TV player",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                val kind = tvKind.ifBlank { PiNow.KIND_LINK }
+                if (kind == PiNow.KIND_AMBIENT) {
+                    Text(
+                        text = "Ambient photos are on the TV. Any paired phone can change them below.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    WatchTransportBar(
+                        status = watchStatus,
+                        onPlayPause = state::watchTogglePlay,
+                        onSkipBack = { state.watchSeekRel(-10.0) },
+                        onSkipForward = { state.watchSeekRel(10.0) },
+                        onSeekTo = state::watchSeekTo,
+                        onSelectSpeed = state::watchSetSpeed,
+                        onSelectCaption = state::watchSelectCaption,
+                        onSelectAudio = state::watchSelectAudio,
+                        onVolume = state::watchSetVolume,
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = if (watchStatus == null) "Syncing with the TV player…"
+                        else when (kind) {
+                            PiNow.KIND_AUDIO -> "Music on TV — any paired phone can control it"
+                            PiNow.KIND_CAST -> "Casting to TV — any paired phone can control it"
+                            PiNow.KIND_IPTV -> "Live TV on the TV"
+                            else -> "Controlling the TV player"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    SquirclePill(
+                        text = "Stop on TV",
+                        style = PillStyle.Secondary,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = state::watchStop,
+                    )
+                }
             } else if (videoLive) {
                 TransportBar(
                     isPlaying = true,

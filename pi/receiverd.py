@@ -4258,14 +4258,27 @@ def _build_state_snapshot(rev=None):
         source = str(meta.get("app") or ("rtsp-audio" if kind == "audio"
                                          else "rtsp"))
         try:
-            position = round(float(meta.get("positionMs") or 0) / 1000.0, 3)
+            base_pos = float(meta.get("positionMs") or 0) / 1000.0
         except (TypeError, ValueError):
-            position = None
+            base_pos = 0.0
         try:
-            duration = round(float(meta.get("durationMs") or 0) / 1000.0, 3)
+            duration = round(max(0.0, float(meta.get("durationMs") or 0) / 1000.0), 3)
         except (TypeError, ValueError):
             duration = 0.0
-        paused = not bool(meta.get("playing"))
+        # Multi-phone sync: paused is BOTH the TV's own pause (set by any
+        # phone's toggle command) and the source phone's app being paused.
+        mpv_paused = _mpv_get("pause") is True
+        playing_meta = bool(meta.get("playing"))
+        paused = mpv_paused or not playing_meta
+        pos_s = base_pos
+        if playing_meta and not mpv_paused and STATE.meta_wall:
+            try:
+                pos_s += max(0.0, time.time() - float(STATE.meta_wall))
+            except (TypeError, ValueError):
+                pass
+        if duration > 0:
+            pos_s = min(pos_s, duration)
+        position = round(max(0.0, pos_s), 3)
         state = "playing" if STATE.casting and not paused else (
             "paused" if STATE.casting else "starting")
         media = {"album": meta.get("album") or "",
@@ -4355,7 +4368,13 @@ def _execute_remote_command(action, msg=None):
             if kind == "idle":
                 return _remote_ack(action, False, error="nothing_playing")
             if action in ("play_pause", "toggle"):
-                want = not (_mpv_get("pause") is True)
+                cur_paused = _mpv_get("pause") is True
+                # Mirror/music cast: a paused source app also counts as
+                # paused, so Play never "toggles" into pausing the TV again.
+                if kind in ("cast", "audio") and not bool(
+                        (STATE.cast_meta or {}).get("playing")):
+                    cur_paused = True
+                want = not cur_paused
             else:
                 want = action == "pause"
             ok = _mpv_cmd("set_property", "pause", bool(want))
@@ -5048,6 +5067,9 @@ def _live_commit(gen, channel_id, name, att, attempts, ai, si, codec, warning):
                      source=att.get("label", "") or "",
                      sourceIndex=si,
                      sourceCount=len(getattr(STATE, "live_streams", []) or []))
+    # Multi-phone sync: every paired phone gets the snapshot when live TV
+    # actually starts, so a second phone can show + control it.
+    _broadcast_snapshot()
     _start_live_watcher(gen, name)
     return True
 
@@ -9066,6 +9088,15 @@ class Handler(BaseHTTPRequestHandler):
                     "bitrate": int(msg.get("bitrate") or STATE.cast_meta.get("bitrate", 0)),
                 }
                 STATE.meta_wall = time.time()
+                # Multi-phone sync: push a fresh snapshot to every phone
+                # when the casting phone's track/pause state changes.
+                snap_key = (STATE.cast_meta["title"], STATE.cast_meta["artist"],
+                            STATE.cast_meta["album"], STATE.cast_meta["app"],
+                            STATE.cast_meta["playing"])
+                snap_changed = snap_key != getattr(STATE, "cast_snap_key", None)
+                STATE.cast_snap_key = snap_key
+                if STATE.casting and snap_changed:
+                    _broadcast_snapshot()
                 art_b64 = msg.get("artworkB64") or ""
                 if art_b64:
                     _apply_art_b64(art_b64)

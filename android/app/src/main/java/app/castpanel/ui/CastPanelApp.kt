@@ -114,6 +114,7 @@ fun CastPanelApp(
     val nowPlaying by state.nowPlaying.collectAsState()
     val artwork by state.artwork.collectAsState()
     val watchStatus by state.watchStatus.collectAsState()
+    val piNow by state.piNow.collectAsState()
     val linkState by state.linkState.collectAsState()
     val controlTarget by state.controlTarget.collectAsState()
     val mediaAccess by state.mediaAccess.collectAsState()
@@ -178,31 +179,45 @@ fun CastPanelApp(
                     }
                 }
                 if (showMini) {
+                    val piOnTv = controlTarget == ControlTarget.Pi
+                    val tvPaused = watchStatus?.paused ?: piNow?.paused ?: true
+                    val tvKind = piNow?.kind ?: watchStatus?.kind ?: ""
+                    val tvKnown = watchStatus != null || piNow != null
                     MiniPlayerBar(
                         artwork = artwork,
                         title = when {
-                            controlTarget == ControlTarget.Pi ->
-                                watchStatus?.title?.ifBlank { "TV player" } ?: "TV player"
+                            piOnTv ->
+                                watchStatus?.title?.ifBlank { null }
+                                    ?: piNow?.title?.ifBlank { null } ?: "TV player"
                             linkState is LinkUiState.Playing ->
                                 (linkState as LinkUiState.Playing).title.ifBlank { "TV player" }
                             else -> nowPlaying.title.ifBlank { "Now playing" }
                         },
                         subtitle = when {
-                            controlTarget == ControlTarget.Pi ->
-                                if (watchStatus == null) "Syncing with TV…"
-                                else if (watchStatus?.paused == false) "Playing on TV" else "Paused on TV"
+                            piOnTv ->
+                                if (!tvKnown) "Syncing with TV…"
+                                else when (tvKind) {
+                                    PiNow.KIND_AUDIO ->
+                                        if (tvPaused) "Paused on TV" else "Music on TV"
+                                    PiNow.KIND_CAST ->
+                                        if (tvPaused) "Paused on TV" else "Casting to TV"
+                                    PiNow.KIND_AMBIENT -> "Ambient photos"
+                                    PiNow.KIND_IPTV -> "Live TV on TV"
+                                    else -> if (tvPaused) "Paused on TV" else "Playing on TV"
+                                }
                             linkState is LinkUiState.Playing -> "Playing on TV"
                             else -> nowPlaying.artist.ifBlank { nowPlaying.appLabel }
                         },
-                        isPlaying = if (controlTarget == ControlTarget.Pi) {
-                            watchStatus?.paused == false
+                        isPlaying = if (piOnTv) {
+                            tvKnown && !tvPaused
                         } else nowPlaying.isPlaying,
-                        toggleEnabled = if (controlTarget == ControlTarget.Pi) {
-                            watchStatus != null
+                        toggleEnabled = if (piOnTv) {
+                            tvKnown && watchStatus?.canPause != false &&
+                                tvKind != PiNow.KIND_AMBIENT
                         } else nowPlaying.hasSession && mediaAccess,
                         onOpen = { tab = Tab.Home },
                         onToggle = {
-                            if (controlTarget == ControlTarget.Pi) state.watchTogglePlay()
+                            if (piOnTv) state.watchTogglePlay()
                             else state.transportToggle()
                         },
                     )

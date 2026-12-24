@@ -134,6 +134,13 @@ data class WatchStatusUi(
     val subtitles: List<MediaTrackUi> = emptyList(),
     val audioTracks: List<MediaTrackUi> = emptyList(),
     val stats: Boolean = false,
+    /** youtube | link | iptv | cast | audio */
+    val kind: String = PiNow.KIND_LINK,
+    val isLive: Boolean = false,
+    val canSeek: Boolean = true,
+    val canSpeed: Boolean = true,
+    val canPause: Boolean = true,
+    val canVolume: Boolean = true,
 )
 
 /** One item from the source app's published playback queue. */
@@ -696,6 +703,11 @@ class CastPanelState(context: Context) {
     val controlTarget: StateFlow<ControlTarget> = _controlTarget.asStateFlow()
     private val _watchStatus = MutableStateFlow<WatchStatusUi?>(null)
     val watchStatus: StateFlow<WatchStatusUi?> = _watchStatus.asStateFlow()
+    // Multi-phone sync: what the Pi is playing right now, from state.snapshot.
+    // Non-null for every active kind (link, iptv, cast, audio, ambient) so a
+    // second phone sees and controls what the first phone cast.
+    private val _piNow = MutableStateFlow<PiNow?>(null)
+    val piNow: StateFlow<PiNow?> = _piNow.asStateFlow()
     @Volatile private var lastSubSid: Int? = null
 
     // WH024: last link source text + bookmark key (the bookmark is the
@@ -779,6 +791,9 @@ class CastPanelState(context: Context) {
         }
         control.onWatchStatus = { position, duration, paused, speed, sid, aid, title, raw ->
             if (sid != null) lastSubSid = sid
+            val kind = raw.optString("kind").ifBlank { PiNow.KIND_LINK }
+            val caps = raw.optJSONObject("capabilities")
+            val live = raw.optBoolean("isLive", false) || kind == PiNow.KIND_IPTV
             _watchStatus.value = WatchStatusUi(
                 positionSec = position,
                 durationSec = duration,
@@ -790,14 +805,34 @@ class CastPanelState(context: Context) {
                 subtitles = parseMediaTracks(raw.optJSONArray("subtitles")),
                 audioTracks = parseMediaTracks(raw.optJSONArray("audio")),
                 stats = _videoStatsOverlay.value,
+                kind = kind,
+                isLive = live,
+                canSeek = (caps?.optBoolean("canSeek", !live) ?: !live) && !live &&
+                    kind != PiNow.KIND_CAST && kind != PiNow.KIND_AUDIO &&
+                    kind != PiNow.KIND_AMBIENT,
+                canSpeed = caps?.optBoolean("canSpeed", kind == PiNow.KIND_LINK || kind == PiNow.KIND_YOUTUBE)
+                    ?: (kind == PiNow.KIND_LINK || kind == PiNow.KIND_YOUTUBE),
+                canPause = caps?.optBoolean("canPause", true) ?: true,
+                canVolume = caps?.optBoolean("canVolume", true) ?: true,
             )
         }
         // Re-sync the TV stats overlay preference whenever the control link
         // comes up (welcome -> Connected), so the Pi matches this phone.
+        // On disconnect drop the Pi mirror so stale TV controls never linger.
         scope.launch {
             controlStatus.collect { st ->
                 if (st == ControlStatus.Connected) {
                     control.sendJson(WsProtocol.commandStats(_videoStatsOverlay.value))
+                } else if (st == ControlStatus.Disconnected) {
+                    if (_piNow.value != null) {
+                        _piNow.value = null
+                        if (_linkState.value !is LinkUiState.Playing &&
+                            _linkState.value !is LinkUiState.WaitingPiAck
+                        ) {
+                            _watchStatus.value = null
+                        }
+                        refreshControlTarget()
+                    }
                 }
             }
         }
@@ -808,8 +843,16 @@ class CastPanelState(context: Context) {
             val rev = snap.optLong("revision", 0L)
             if (rev >= lastSnapshotRev) {
                 lastSnapshotRev = rev
-                val kind = snap.optString("kind")
-                if (kind == "youtube" || kind == "link" || kind == "iptv") {
+                val now = PiNow.fromSnapshot(snap)
+                _piNow.value = now
+                if (now == null) {
+                    _watchStatus.value = null
+                    // Pi says idle: drop a stale local "Playing" link state
+                    // (e.g. the other phone stopped the stream).
+                    if (_linkState.value is LinkUiState.Playing) {
+                        _linkState.value = LinkUiState.Idle
+                    }
+                } else if (now.isVideoLink || now.kind == PiNow.KIND_IPTV) {
                     val thumb = snap.optString("thumbnail")
                         .ifBlank { snap.optString("thumb") }
                     if (thumb.isNotBlank() && thumb != lastThumbUrl) {
@@ -825,36 +868,61 @@ class CastPanelState(context: Context) {
                             }
                         }
                     }
-                    val pb = snap.optJSONObject("playback")
+                    val prev = _watchStatus.value?.takeIf { it.kind == now.kind }
                     _watchStatus.value = WatchStatusUi(
-                        positionSec = if (pb?.isNull("position") != false) null
-                            else pb!!.optDouble("position"),
-                        durationSec = pb?.optDouble("duration", 0.0) ?: 0.0,
-                        paused = pb?.optBoolean("paused", false) ?: false,
-                        speed = (pb?.optDouble("speed", 1.0) ?: 1.0).toFloat(),
-                        sid = _watchStatus.value?.sid,
-                        title = snap.optString("title"),
-                        aid = _watchStatus.value?.aid,
-                        subtitles = _watchStatus.value?.subtitles.orEmpty(),
-                        audioTracks = _watchStatus.value?.audioTracks.orEmpty(),
+                        positionSec = now.positionSec,
+                        durationSec = now.durationSec,
+                        paused = now.paused,
+                        speed = now.speed,
+                        sid = prev?.sid,
+                        title = now.title,
+                        aid = prev?.aid,
+                        subtitles = prev?.subtitles.orEmpty(),
+                        audioTracks = prev?.audioTracks.orEmpty(),
                         stats = _videoStatsOverlay.value,
+                        kind = now.kind,
+                        isLive = now.isLive,
+                        canSeek = now.canSeek,
+                        canSpeed = now.canSpeed,
+                        canPause = now.canPause,
+                        canVolume = now.canVolume,
                     )
-                } else if (kind == "idle") {
+                } else if (now.kind == PiNow.KIND_CAST || now.kind == PiNow.KIND_AUDIO) {
+                    // Screen mirror / music cast: pause + volume only, no seek.
+                    _watchStatus.value = WatchStatusUi(
+                        positionSec = now.positionSec,
+                        durationSec = now.durationSec,
+                        paused = now.paused,
+                        speed = 1f,
+                        sid = null,
+                        title = now.title,
+                        aid = null,
+                        stats = false,
+                        kind = now.kind,
+                        isLive = false,
+                        canSeek = false,
+                        canSpeed = false,
+                        canPause = now.canPause,
+                        canVolume = now.canVolume,
+                    )
+                } else {
+                    // Ambient photos: the Home "TV idle screen" card drives it.
                     _watchStatus.value = null
                 }
+                refreshControlTarget()
             }
         }
-        // WH025 PATCH: the target follows the Pi-acked link state only.
+        // WH025 PATCH (multi-phone): the target follows this phone's own link
+        // session OR whatever the Pi reports it is playing, unless this phone
+        // is itself casting audio/video (then its local source bar stays).
         scope.launch {
-            _linkState.collect { ls ->
-                val pi = ls is LinkUiState.Playing || ls is LinkUiState.WaitingPiAck
-                val target = if (pi) ControlTarget.Pi else ControlTarget.Phone
-                if (_controlTarget.value != target) {
-                    _controlTarget.value = target
-                    Log.i(TAG, "control target -> $target (link=${ls::class.simpleName})")
-                }
-                if (!pi) _watchStatus.value = null
-            }
+            _linkState.collect { refreshControlTarget() }
+        }
+        scope.launch {
+            AudioCaptureState.casting.collect { refreshControlTarget() }
+        }
+        scope.launch {
+            VideoCaptureState.casting.collect { refreshControlTarget() }
         }
         control.onWatchReresolve = { rung, reason, position ->
             onWatchReresolve(rung, reason, position)
@@ -1382,6 +1450,28 @@ class CastPanelState(context: Context) {
 
     /** Blocking resolve for the loopback API (must not run on the main thread). */
     fun resolveLinkBlocking(text: String): ResolveResult = AdFreeResolver.resolve(text)
+
+    /**
+     * Multi-phone sync: pick the one control target. Pi when this phone's
+     * own link is active OR the Pi reports something playing and this phone
+     * is not itself casting audio/video here (then the local bar stays).
+     */
+    private fun refreshControlTarget() {
+        val ls = _linkState.value
+        val linkLocal = ls is LinkUiState.Playing || ls is LinkUiState.WaitingPiAck
+        val localCast = AudioCaptureState.casting.value || VideoCaptureState.casting.value
+        val pi = linkLocal || (_piNow.value != null && !localCast)
+        val target = if (pi) ControlTarget.Pi else ControlTarget.Phone
+        if (_controlTarget.value != target) {
+            _controlTarget.value = target
+            Log.i(
+                TAG,
+                "control target -> $target (link=${ls::class.simpleName}, " +
+                    "pi=${_piNow.value?.kind}, localCast=$localCast)",
+            )
+        }
+        if (!pi) _watchStatus.value = null
+    }
 
     private fun onLinkSessionState(
         state: String, error: String?, title: String?,
@@ -2014,6 +2104,12 @@ class CastPanelState(context: Context) {
         val paused = _watchStatus.value?.paused ?: false
         control.sendJson(WsProtocol.sessionCommand("toggle"))
         Log.i(TAG, "control target=pi: toggle (was paused=$paused)")
+    }
+
+    /** Stop whatever is playing on the Pi (from any paired phone). */
+    fun watchStop() {
+        control.sendJson(WsProtocol.sessionCommand("stop"))
+        Log.i(TAG, "control target=pi: stop")
     }
 
     fun watchSeekRel(deltaSec: Double) {
