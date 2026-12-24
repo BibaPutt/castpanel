@@ -1932,9 +1932,27 @@ class CastPanelState(context: Context) {
         }
     }
 
+    // TV volume taps can come much faster than the TV can take CEC steps,
+    // so they are coalesced here: one request in flight, paced, net
+    // direction, capped burst. Other remote keys still go straight through.
+    private val tvVolumeLock = Any()
+    private var tvVolumePending = 0
+    private var tvVolumePump: Job? = null
+
     fun tvVolume(action: String) = tvRemote(action)
 
     fun tvRemote(action: String) {
+        if (action == "volume_up" || action == "volume_down") {
+            val step = if (action == "volume_up") 1 else -1
+            synchronized(tvVolumeLock) {
+                tvVolumePending = (tvVolumePending + step)
+                    .coerceIn(-TV_VOLUME_MAX_BURST, TV_VOLUME_MAX_BURST)
+                if (tvVolumePump?.isActive != true) {
+                    tvVolumePump = scope.launch(Dispatchers.IO) { drainTvVolume() }
+                }
+            }
+            return
+        }
         val target = ambientTarget()
         if (target == null) {
             _cecNotice.value = "No paired receiver."
@@ -1950,6 +1968,43 @@ class CastPanelState(context: Context) {
                 res.ok -> "Done."
                 else -> "The TV did not answer."
             }
+        }
+    }
+
+    private suspend fun drainTvVolume() {
+        while (true) {
+            val step = synchronized(tvVolumeLock) {
+                if (tvVolumePending == 0) {
+                    tvVolumePump = null
+                    return
+                }
+                val s = if (tvVolumePending > 0) 1 else -1
+                tvVolumePending -= s
+                s
+            }
+            val target = ambientTarget()
+            if (target == null) {
+                synchronized(tvVolumeLock) {
+                    tvVolumePending = 0
+                    tvVolumePump = null
+                }
+                _cecNotice.value = "No paired receiver."
+                return
+            }
+            val action = if (step > 0) "volume_up" else "volume_down"
+            val res = iptvClient.cec(target.first, target.second, action)
+            if (res == null) {
+                // Do not keep hammering a dead link; drop the rest of the burst.
+                synchronized(tvVolumeLock) { tvVolumePending = 0 }
+            }
+            _cecNotice.value = when {
+                res == null -> "Could not reach the TV."
+                res.ok && res.method == "cec" -> remoteAck(action)
+                res.message != null -> res.message
+                res.ok -> "Done."
+                else -> "The TV did not answer."
+            }
+            delay(TV_VOLUME_GAP_MS)
         }
     }
 
@@ -2445,5 +2500,7 @@ class CastPanelState(context: Context) {
         const val LINK_STOP_TIMEOUT_MS = 3_000L
         const val LINK_WEB_ACK_TIMEOUT_MS = 90_000L
         const val BITCHORD_PACKAGE = "com.music.bitchord"
+        const val TV_VOLUME_GAP_MS = 90L
+        const val TV_VOLUME_MAX_BURST = 8
     }
 }

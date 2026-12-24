@@ -135,6 +135,8 @@ Available actions include the direction pad, select/OK, back, home, menu, info, 
 
 CEC support varies a lot between TV brands. If `cec-ctl --list-devices` (or the remote screen) finds no adapter, CEC is unavailable on that wiring/TV combination — the rest of CastPanel still works.
 
+Volume keys are paced: rapid taps are coalesced on the phone and the Pi sends at most a small capped burst of CEC steps (about one every 120 ms), pausing whenever another TV key needs the adapter, so fast tapping never builds a long queue or makes the remote feel stuck.
+
 ## Bluetooth headphone audio
 
 CastPanel can send the TV's audio to a Bluetooth headset while the picture stays on HDMI.
@@ -182,7 +184,7 @@ The **Diagnostics** area reports what the Pi can measure: SoC temperature (`vcge
 | **Ambient Photos** | Album links, active album selection, photo grid, rotate, show now, delete/undo, resync. |
 | **LED Panel** | RGB mode, colour, brightness, speed and sensitivity; shows whether the GPIO driver is available. |
 
-The UI is Jetpack Compose with Material 3, a dark theme, a 4-tab bottom bar (Cast / Live TV / Movies & TV / Settings), and a content cap on large screens/tablets. Status shown in the app is driven by acknowledgements and snapshots from the Pi rather than optimistic local toggles, which is what lets every paired phone show the same playback state.
+The UI is Jetpack Compose with Material 3, a dark theme, a 5-tab bottom bar (Cast / Live TV / Movies & TV / Remote / Settings), and a content cap on large screens/tablets. Status shown in the app is driven by acknowledgements and snapshots from the Pi rather than optimistic local toggles, which is what lets every paired phone show the same playback state.
 
 ## Known limitations
 

@@ -5712,8 +5712,13 @@ def _cec_available():
 
 
 def _cec_run(args, timeout=5):
+    global CEC_PRIO_WAITERS
     if not _cec_available():
         return 1, "cec unavailable"
+    # Tell the low-priority volume worker a normal key is waiting so it backs
+    # off instead of making this key queue behind another volume step.
+    with CEC_PRIO_GUARD:
+        CEC_PRIO_WAITERS += 1
     try:
         with CEC_LOCK:
             p = subprocess.run([_cec_bin(), "-d", CEC_DEV] + list(args),
@@ -5721,6 +5726,9 @@ def _cec_run(args, timeout=5):
         return p.returncode, (p.stdout or "") + (p.stderr or "")
     except Exception as exc:
         return 1, str(exc)
+    finally:
+        with CEC_PRIO_GUARD:
+            CEC_PRIO_WAITERS -= 1
 
 
 def _cec_status():
@@ -5733,16 +5741,37 @@ def _cec_status():
 CEC_VOL_COND = threading.Condition()
 CEC_VOL_PENDING = 0
 CEC_VOL_WORKER = None
+CEC_VOL_MAX_PENDING = 8     # cap a fast burst; extra taps are dropped
+CEC_VOL_MIN_GAP = 0.12      # seconds between CEC steps so the TV is not flooded
+CEC_PRIO_WAITERS = 0        # non-volume CEC commands waiting for the adapter
+CEC_PRIO_GUARD = threading.Lock()
 
 
 def _cec_volume_step(step):
-    """Send ONE TV volume step (CEC, mpv fallback). Returns method used."""
+    """Send ONE TV volume step (CEC, mpv fallback). Returns the method used.
+
+    Volume is low priority: when another TV key is waiting for the CEC
+    adapter (or it is busy), return "deferred" so the step is retried later
+    instead of making that key wait behind a burst of volume steps."""
     if not _cec_available():
         _mpv_cmd("add", "volume", 5 * step)
         return "mpv"
-    ui = "volume-up" if step > 0 else "volume-down"
-    rc, out = _cec_run(["--playback", "--to", "0",
-                        "--user-control-pressed", "ui-cmd=" + ui], timeout=2)
+    with CEC_PRIO_GUARD:
+        if CEC_PRIO_WAITERS > 0:
+            return "deferred"
+    if not CEC_LOCK.acquire(timeout=0.2):
+        return "deferred"
+    try:
+        p = subprocess.run(
+            [_cec_bin(), "-d", CEC_DEV, "--playback", "--to", "0",
+             "--user-control-pressed",
+             "ui-cmd=" + ("volume-up" if step > 0 else "volume-down")],
+            capture_output=True, text=True, timeout=2)
+        rc, out = p.returncode, (p.stdout or "") + (p.stderr or "")
+    except Exception:
+        return "deferred"
+    finally:
+        CEC_LOCK.release()
     if rc == 0 and "Not Acknowledged" not in out:
         return "cec"
     _mpv_cmd("add", "volume", 5 * step)
@@ -5750,20 +5779,37 @@ def _cec_volume_step(step):
 
 
 def _cec_volume_worker():
-    """Drain queued volume clicks in order. Keeping this off the HTTP
-    request threads means rapid clicks never pile up behind CEC_LOCK."""
+    """Drain queued volume clicks in order, paced. Keeping this off the HTTP
+    request threads means rapid clicks never pile up behind CEC_LOCK, and the
+    pacing/cap stops a fast burst from flooding the TV's CEC stack."""
     global CEC_VOL_PENDING
+    last = 0.0
     while True:
         with CEC_VOL_COND:
             while CEC_VOL_PENDING == 0:
                 CEC_VOL_COND.wait()
+        gap = CEC_VOL_MIN_GAP - (time.monotonic() - last)
+        if gap > 0:
+            time.sleep(gap)
+        with CEC_VOL_COND:
+            if CEC_VOL_PENDING == 0:
+                continue
             step = 1 if CEC_VOL_PENDING > 0 else -1
             CEC_VOL_PENDING -= step
         try:
-            _cec_volume_step(step)
+            res = _cec_volume_step(step)
         except Exception as exc:
             log("cec volume step failed:", exc)
-        time.sleep(0.05)
+            res = "mpv"
+        if res == "deferred":
+            # Another key needs the TV; put the step back and retry shortly.
+            with CEC_VOL_COND:
+                CEC_VOL_PENDING = max(
+                    -CEC_VOL_MAX_PENDING,
+                    min(CEC_VOL_MAX_PENDING, CEC_VOL_PENDING + step))
+            time.sleep(0.05)
+            continue
+        last = time.monotonic()
 
 
 def _cec_volume_enqueue(step):
@@ -5773,8 +5819,9 @@ def _cec_volume_enqueue(step):
             CEC_VOL_WORKER = threading.Thread(
                 target=_cec_volume_worker, daemon=True, name="cec-volume")
             CEC_VOL_WORKER.start()
-        if abs(CEC_VOL_PENDING) < 60:
-            CEC_VOL_PENDING += int(step)
+        CEC_VOL_PENDING = max(
+            -CEC_VOL_MAX_PENDING,
+            min(CEC_VOL_MAX_PENDING, CEC_VOL_PENDING + int(step)))
         CEC_VOL_COND.notify()
 
 

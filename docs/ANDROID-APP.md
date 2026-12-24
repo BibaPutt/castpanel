@@ -127,7 +127,7 @@ Flickola (VidRift) sources are fetched inside a hidden WebView so the same-origi
 
 ### TV Remote
 
-A CEC remote: direction pad, OK/select, back, home, menu, info, media transport keys, volume up/down and TV power. Requires the Pi's `cec-utils` package and a CEC-capable TV connection.
+A CEC remote: direction pad, OK/select, back, home, menu, info, media transport keys, volume up/down and TV power. It has its own **Remote** tab in the bottom bar (also reachable from the floating button in Settings and Live TV). Requires the Pi's `cec-utils` package and a CEC-capable TV connection. Fast volume taps are coalesced and paced so the remote stays responsive.
 
 ### Ambient Photos
 

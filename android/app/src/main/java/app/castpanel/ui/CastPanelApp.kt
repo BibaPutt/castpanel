@@ -64,17 +64,16 @@ import app.castpanel.ui.theme.CastPanelTheme
 import app.castpanel.ui.theme.rememberReducedMotion
 
 /**
- * Bottom-bar destinations: Cast · Live TV · Movies & TV · Settings.
- * Remote (opened from the floating button in Settings / Live TV) and Photos
- * (opened from Settings → Ambient idle) are full screens reached from those
- * entry points, so they stay out of the bar.
+ * Bottom-bar destinations: Cast · Live TV · Movies & TV · Remote · Settings.
+ * Photos (opened from Settings → Ambient idle) is a full screen reached from
+ * that entry point, so it stays out of the bar.
  */
 private enum class Tab(val label: String, val icon: ImageVector, val inBar: Boolean = true) {
     Home("Cast", Icons.Filled.Cast),
     LiveTv("Live TV", Icons.Filled.LiveTv),
     Media("Movies & TV", Icons.Filled.Movie),
+    Remote("Remote", Icons.Filled.SettingsRemote),
     Settings("Settings", Icons.Filled.Settings),
-    Remote("Remote", Icons.Filled.SettingsRemote, inBar = false),
     Photos("Photos", Icons.Filled.PhotoLibrary, inBar = false),
 }
 
@@ -166,7 +165,7 @@ fun CastPanelApp(
                             )
                             Tab.Remote -> TvRemoteScreen(
                                 state = state,
-                                onBack = { tab = Tab.Settings },
+                                onBack = null,
                             )
                             Tab.Settings -> SettingsScreen(
                                 state = state,
@@ -369,6 +368,8 @@ private fun BottomBar(current: Tab, onSelect: (Tab) -> Unit) {
                         } else {
                             MaterialTheme.colorScheme.onSurfaceVariant
                         },
+                        maxLines = 1,
+                        softWrap = false,
                     )
                 }
             }
