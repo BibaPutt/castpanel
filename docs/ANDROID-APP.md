@@ -5,7 +5,7 @@ The phone side of CastPanel is a native Android app written in **Kotlin + Jetpac
 | | |
 | --- | --- |
 | Application ID | `app.castpanel` |
-| Version | `0.2.0` (versionCode 2) |
+| Version | `0.3.0` (versionCode 3) |
 | Min SDK | 26 (Android 8.0) |
 | Target / compile SDK | 36 |
 | Kotlin / AGP / Gradle | Kotlin 2.0.21, Android Gradle Plugin 8.9.2, Gradle 8.11.1 |
@@ -92,6 +92,8 @@ The control panel. It shows the selected receiver, what is currently playing, th
 - quality/stream choices when the resolver offers them,
 - a link field / share-handled text for links and pages.
 
+When **another paired phone** starts something, the Home screen switches to the TV view on its own: the card shows "On TV" with the title, and the transport bar follows what the Pi reports. Seek, ±10 s and speed appear only for seekable link/YouTube video; Live TV shows a **LIVE** label with play/pause, captions/audio and volume; screen mirror and music cast show play/pause, volume and **Stop on TV**; ambient photos show a short note instead of a transport bar. The phone that is casting keeps its own local controls.
+
 **Long-press the "CastPanel" wordmark** at the top to toggle the TV debug stats overlay. The same switch lives in **Settings → Diagnostics**.
 
 ### Receivers tab
@@ -118,6 +120,14 @@ Opened from the receiver chip on Home. It gathers the things tied to the selecte
 ### Live TV
 
 Browse/search the Pi's iptv-org catalogue, filter by country/category/language, open **My TV** and add user M3U playlist URLs. Picking a channel starts it on the TV. Inside the session, source chips let you switch mirrors and quality chips let you pick an HLS variant.
+
+### Movies & TV (WatchWave)
+
+A built-in WebView browser that opens the WatchWave site, with a **TV-only** cast sheet (rows that play on the TV). The app follows the site's search suggestions, cards and title dialogs to learn what you are looking at, opens the site's title page, and the sheet lists the player servers found for that title — **Orion, Titan, Atlas, Lyra, BigBang, Polaris** and others (Vela appears only when the site has it enabled, currently off on the site) — followed by StreamRip rows and a Harbour fallback note.
+
+Flickola (VidRift) sources are fetched inside a hidden WebView so the same-origin request carries the browser context; the extra playback headers the embed host wants are sent to the Pi with the stream and applied to mpv. `StreamRip`, `Harbour` and the file/mirror rows come from the same page data. The system back button and the app bar back arrow step back through the WatchWave page history first and only then leave to CastPanel. Phone audio stays silent while the TV plays.
+
+> WatchWave and its player servers are third-party services outside this project; the sheet only lists servers the site returns at that moment.
 
 ### TV Remote
 

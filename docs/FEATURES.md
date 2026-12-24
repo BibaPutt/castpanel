@@ -11,13 +11,14 @@ CastPanel has one job: let the phone decide what the TV shows, then get out of t
 | Discovery & pairing | mDNS browse, 6-digit code entry, token stored on device | mDNS responder, `POST /pair`, fresh code every boot, 3-attempt lockout |
 | Watch (links / YouTube) | NewPipeExtractor resolve on the phone, quality choice, SponsorBlock segments, share-sheet intake | mpv plays the chosen stream, watch monitor saves progress and skips segments |
 | Live TV | Search/browse the catalogue, filters, sources, quality chips | `iptv.py` builds the catalogue, ranks HLS variants, resolves streams for mpv |
+| Movies & TV (WatchWave) | Built-in WebView browser with a TV-only cast sheet; lists the player servers found for the title (Orion, Titan, Atlas, Lyra, BigBang, Polaris…), StreamRip rows and a Harbour fallback; Flickola/VidRift sources fetched via hidden WebView | mpv plays the chosen stream with the extra embed-host headers sent by the phone |
 | Local movies | Folder browser over HTTP | Serves and plays files from `/var/lib/castpanel/media` |
 | Ambient idle | Add album links, pick active albums, rotate/delete/show photos, resync | Downloads public albums/Drive folders, manages the index, runs the slideshow |
 | TV remote | Direction pad, select/back/home, volume, power | `cec-ctl` over HDMI-CEC |
 | Bluetooth audio | Scan, pair, connect/disconnect headphones | BlueZ + BlueALSA; mpv keeps video on HDMI and switches audio output |
 | LED panel (optional) | Mode, colour, brightness, speed | `led.py` drives GPIO 17/27/22 through PWM |
 | Diagnostics | Temperature, uptime, PSU/throttle state, stream info, debug overlay switch | `vcgencmd`, procfs, mpv properties |
-| Multi-device sync | Every paired phone receives state pushes | One WebSocket registry broadcasts each state change |
+| Multi-phone sync | Every paired phone follows the Pi's `state.snapshot` and can control the TV (link/YouTube, Live TV, mirror, music cast, ambient); the casting phone keeps its local bar | One WebSocket registry broadcasts snapshots on every state change, live-TV start and cast metadata update; cast/audio snapshots report pause + interpolated position |
 
 ---
 
@@ -64,9 +65,31 @@ Turn it on or off from:
 
 The setting is sent as a `session.command` with `action: "stats"`, persisted on the Pi as `videoStatsOverlay` in `settings.json`, and survives restarts. The flag is acknowledged by the Pi before the UI reports it (`command.ack`), in line with the project's "state comes from the Pi" rule.
 
+## Movies & TV (WatchWave)
+
+The **Movies & TV** tab opens the WatchWave site inside the app in a WebView. The site is browsed as-is; the app only adds a cast sheet that plays on the TV instead of in the phone.
+
+- **Follow what you are looking at** — tapping a card, a search suggestion or opening a title's details dialog tells the app which title is selected, so the cast sheet is about that title.
+- **TV-only sheet** — "Play on TV" rows list the player servers the site reports for the title: Orion, Titan, Atlas, Lyra, BigBang, Polaris and others, in a fixed order and without servers the site has switched off (Vela is currently off on the site). Below them come StreamRip rows and a Harbour fallback note.
+- **Flickola / VidRift** — provider sources are fetched inside a hidden WebView with the embed site's cookies, so same-origin requests work; the extra headers the embed host requires (Origin, Sec-Fetch-*, client hints) travel with the stream to the Pi and are set on mpv's `http-header-fields`.
+- **Back first stays in the site** — the app bar arrow and the Android back button walk back through WatchWave history before returning to CastPanel.
+- **Phone stays silent** — the phone does not play the video while the TV does.
+
+> WatchWave, Flickola/VidRift and their player servers are third-party services. They can change, rate-limit or switch servers off at any time.
+
+## Multi-phone sync
+
+Pair a second phone with the same Pi (see above) and both phones stay in step through the Pi's `state.snapshot` broadcasts.
+
+- **Every phone sees what is playing** — title, kind (link/YouTube, Live TV, screen mirror, music cast, ambient), progress, paused state and the stream's capabilities. The Home card shows "On TV" with the title; the mini player follows the same state.
+- **Controls match the stream** — seek bar, ±10 s, speed and captions/audio for seekable link/YouTube video; a **LIVE** label with play/pause, captions/audio and volume for Live TV (never a seek bar); play/pause, volume and **Stop on TV** for screen mirror and music cast; an ambient note when the TV is showing photos.
+- **Stop on TV** — any phone can stop playback and return the TV to its idle/ambient screen.
+- **Casting phone keeps its own controls** — while a phone is itself casting audio or video, its Home screen keeps the local source bar and Stop casting; the other phones drive the TV through the shared snapshot.
+- **Limits** — mirror and music cast do not offer seek; next/previous/seek from another phone are not relayed back to the casting phone's source app.
+
 ## Live TV
 
-The Live TV tab turns the Pi into a small IPTV box without any provider account.
+The Live TV tab turns the Pi into a small IPTV box without any provider account. The **Channels** tab opens first.
 
 - **Catalogue** — the Pi mirrors the public [iptv-org](https://iptv-org.github.io/) API into SQLite at `/var/lib/castpanel/iptv.db` and caches the API responses in `iptv-cache/`. The first build on the reference Pi indexed **10,518 channels across 182 countries, 29 categories and 223 languages**. Rebuilds run daily with `ETag` / `Last-Modified`; if the network or API fails, the old catalogue is kept.
 - **Search and filters** — find channels by name and narrow by country, category or language.
@@ -151,7 +174,8 @@ The **Diagnostics** area reports what the Pi can measure: SoC temperature (`vcge
 
 | Screen | What you do there |
 | --- | --- |
-| **Home / Cast** | Shows the current playback and transport controls, receiver chip, and the main action button. The watch transport adds caption and audio dropdowns when a session is active. Long-press the "CastPanel" title to toggle the TV debug overlay. |
+| **Home / Cast** | Shows what is on TV — including playback started from another paired phone — with transport controls that fit the stream kind, "Stop on TV", the receiver chip and the main action button. The watch transport adds caption and audio dropdowns when a session is active. Long-press the "CastPanel" title to toggle the TV debug overlay. |
+| **Movies & TV** | WatchWave in a built-in WebView browser with a TV-only "Play on TV" cast sheet listing the player servers found for the title, StreamRip rows and a Harbour fallback. Back first walks the site history. |
 | **Receivers** | Discovered receivers, pairing code entry, manual IP fallback, selected receiver details. |
 | **Settings** | Receiver pairing reset, quality/bitrate preferences, playback and ambient idle controls, Bluetooth audio, LED panel, TV picture scale, diagnostics, and About. |
 | **Receiver sheet** | Opens from the receiver chip: device details, TV remote, ambient photos, LED panel, and Pi system actions (clean memory, reboot, power off). |
@@ -160,7 +184,7 @@ The **Diagnostics** area reports what the Pi can measure: SoC temperature (`vcge
 | **Ambient Photos** | Album links, active album selection, photo grid, rotate, show now, delete/undo, resync. |
 | **LED Panel** | RGB mode, colour, brightness, speed and sensitivity; shows whether the GPIO driver is available. |
 
-The UI is Jetpack Compose with Material 3, a dark theme, a 3-tab bottom bar (Cast / Receivers / Settings), and a 640 dp content cap on large screens/tablets. Status shown in the app is driven by acknowledgements and snapshots from the Pi rather than optimistic local toggles.
+The UI is Jetpack Compose with Material 3, a dark theme, a 4-tab bottom bar (Cast / Live TV / Movies & TV / Settings), and a content cap on large screens/tablets. Status shown in the app is driven by acknowledgements and snapshots from the Pi rather than optimistic local toggles, which is what lets every paired phone show the same playback state.
 
 ## Known limitations
 
@@ -169,3 +193,5 @@ The UI is Jetpack Compose with Material 3, a dark theme, a 3-tab bottom bar (Cas
 - LAN only. There is no remote-access relay, cloud account or TLS; do not expose port 8787 to the internet.
 - The experimental RTSP capture services under `android/.../capture/` are not part of the stable feature set documented here.
 - Public IPTV streams and public album links can disappear or be region-locked; those failures are outside CastPanel's control.
+- Movies & TV relies on the third-party WatchWave site and its player servers (including Flickola/VidRift); their availability, server list and required headers can change without notice.
+- Multi-phone sync covers play/pause/stop/volume for all kinds, but seek, ±10 s and speed only for seekable link/YouTube video; other phones cannot send next/previous/seek to the casting phone's source app.

@@ -38,6 +38,18 @@ code and no fonts were taken from it.
 - mpv (Pi receiver) — GPL-2.0-or-later, run as external process; CastPanel
   talks to it over IPC/fifo only and does not link or modify it.
 
+## Runtime services (not bundled, no code copied)
+
+- **WatchWave** and its player servers, **Flickola / VidRift**, **StreamRip**, **Harbour** —
+  third-party sites the Movies & TV browser loads in a WebView and whose
+  public player endpoints the app queries for the title being viewed. No code
+  or media is bundled with CastPanel; availability and behaviour are theirs.
+- **iptv-org** — public IPTV catalogue data (CC0 for the list; streams belong
+  to their broadcasters) mirrored by `pi/iptv.py` at runtime.
+- **Google Photos / Google Drive** — public album and folder links used for the
+  ambient slideshow; photos stay the property of their owners.
+- **SponsorBlock** — public skip-segment data consulted best-effort for YouTube links.
+
 ## Licence compliance statement (WH019/WH020)
 
 No GPL/AGPL source was copied into this tree (NewPipeExtractor above is a
