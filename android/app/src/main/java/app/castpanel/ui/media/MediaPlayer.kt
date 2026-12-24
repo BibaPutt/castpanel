@@ -852,6 +852,12 @@ private fun TvPlayer(
     // Send to the Pi (and again on Retry). A new session.start supersedes
     // the previous one on the receiver, so no sessionStop is needed here.
     LaunchedEffect(request.requestId, retryTick) {
+        if (request.reattach && retryTick == 0) {
+            // Re-opened the remote for the stream already playing on the Pi:
+            // keep that session running instead of starting it over.
+            armed = true
+            return@LaunchedEffect
+        }
         armed = false
         if (retryTick == 0) {
             repo.recordPlay(title, request.season, request.episode, request.episodeTitle, resumeSec, 0.0, "tv")
