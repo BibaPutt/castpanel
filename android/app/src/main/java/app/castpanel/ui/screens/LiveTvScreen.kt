@@ -135,7 +135,7 @@ fun LiveTvScreen(
                 .horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            listOf("Live groups", "Channels", "Movies", "Playlists").forEachIndexed { index, label ->
+            listOf("Channels", "Live groups", "Movies", "Playlists").forEachIndexed { index, label ->
                 val selected = section == index
                 Box(
                     modifier = Modifier
@@ -159,8 +159,8 @@ fun LiveTvScreen(
         Spacer(Modifier.height(10.dp))
         Box(modifier = Modifier.weight(1f)) {
             when (section) {
-                0 -> LiveGroupsSection(state)
-                1 -> ChannelsSection(state, meta)
+                0 -> ChannelsSection(state, meta)
+                1 -> LiveGroupsSection(state)
                 2 -> MoviesSection(state)
                 else -> PlaylistsSection(state, meta, onOpenRemote)
             }

@@ -268,18 +268,21 @@ fun shouldBlockWhileTvOn(url: String): Boolean =
  */
 private const val BACK_JS =
     "(function(){" +
+        // Only count elements that are really on screen: hidden dialogs and
+        // 0-size buttons still have client rects and used to swallow the tap.
+        "function shown(el){if(!el)return false;var r=el.getBoundingClientRect();if(r.width<=0||r.height<=0)return false;var cs=getComputedStyle(el);return cs.visibility!=='hidden'&&cs.display!=='none'&&parseFloat(cs.opacity||'1')>0;}" +
         "var e=new CustomEvent('watchwave:android-back',{cancelable:true});" +
         "if(!window.dispatchEvent(e))return true;" +
-        "var dialogs=Array.from(document.querySelectorAll('[role=\"dialog\"][aria-modal=\"true\"]')).filter(function(d){return d.getClientRects().length>0;});" +
+        "var dialogs=Array.from(document.querySelectorAll('[role=\"dialog\"][aria-modal=\"true\"]')).filter(shown);" +
         "if(dialogs.length){var d=dialogs[dialogs.length-1];" +
         "var a=document.activeElement;var t=a&&d.contains(a)?a:d;" +
         "var k=new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true});t.dispatchEvent(k);" +
         "if(!k.defaultPrevented){var c=d.querySelector('button[aria-label*=\"Close\" i],button[aria-label*=\"Cancel\" i],a[aria-label*=\"Close\" i],a[aria-label*=\"Cancel\" i]');if(c)c.click();}" +
         "return true;}" +
         "var closeSearch=document.querySelector('button[aria-label=\"Close search\"]');" +
-        "if(closeSearch&&closeSearch.getClientRects().length){closeSearch.click();return true;}" +
+        "if(shown(closeSearch)){closeSearch.click();return true;}" +
         "var expanded=Array.from(document.querySelectorAll('[aria-expanded=\"true\"]'));" +
-        "for(var i=expanded.length-1;i>=0;i--){if(expanded[i].getClientRects().length){expanded[i].click();return true;}}" +
+        "for(var i=expanded.length-1;i>=0;i--){if(shown(expanded[i])){expanded[i].click();return true;}}" +
         "return false;})()"
 
 /**
@@ -296,7 +299,9 @@ private const val DETECT_JS =
         // "Title details"). Only then does the remembered card count; a
         // remembered card is forgotten once no title dialog is on screen.
         "var c=null;var dlg=false;var an='';try{var ds=document.querySelectorAll('[role=\"dialog\"][aria-modal=\"true\"]');" +
-        "for(var i=0;i<ds.length;i++){var d=ds[i];if(!d.getClientRects().length)continue;" +
+        "for(var i=0;i<ds.length;i++){var d=ds[i];var rr=d.getBoundingClientRect();" +
+        "if(rr.width<=0||rr.height<=0)continue;var dcs=getComputedStyle(d);" +
+        "if(dcs.visibility==='hidden'||dcs.display==='none'||parseFloat(dcs.opacity||'1')<=0)continue;" +
         "var al=d.getAttribute('aria-label')||'';if(al.slice(-8)!==' details')continue;" +
         "dlg=true;an=al.slice(0,-8).trim();if(an==='Title')an='';" +
         "var k=window.__cpCardTitle;if(k&&k.type&&k.id){c={t:k.type,i:String(k.id)};}break;}" +
@@ -925,7 +930,10 @@ fun WatchWaveBrowser(
         }
     }
 
-    BackHandler(enabled = playback == null && fullscreenView == null) {
+    // Back (button or hardware key): close our sheet, then let the site close
+    // its own dialog/search, then step back through WatchWave's pages; only
+    // leave to CastPanel when the WebView has no page left to go back to.
+    fun goBackSmart() {
         if (sheetOpen) {
             sheetOpen = false
         } else {
@@ -934,6 +942,10 @@ fun WatchWaveBrowser(
                 if (webView.canGoBack()) webView.goBack() else onBack()
             }
         }
+    }
+
+    BackHandler(enabled = playback == null && fullscreenView == null) {
+        goBackSmart()
     }
 
     Box(modifier = modifier.fillMaxSize().background(WwBg)) {
@@ -1087,7 +1099,7 @@ fun WatchWaveBrowser(
                     .clip(CircleShape)
                     .background(Color(0xCC141414))
                     .border(1.dp, WwBorder, CircleShape)
-                    .clickable { onBack() },
+                    .clickable { goBackSmart() },
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(
