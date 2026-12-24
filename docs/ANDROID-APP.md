@@ -5,7 +5,7 @@ The phone side of CastPanel is a native Android app written in **Kotlin + Jetpac
 | | |
 | --- | --- |
 | Application ID | `app.castpanel` |
-| Version | `0.3.0` (versionCode 3) |
+| Version | `0.3.1` (versionCode 4) |
 | Min SDK | 26 (Android 8.0) |
 | Target / compile SDK | 36 |
 | Kotlin / AGP / Gradle | Kotlin 2.0.21, Android Gradle Plugin 8.9.2, Gradle 8.11.1 |
