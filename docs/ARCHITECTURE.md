@@ -70,7 +70,7 @@ The one long-lived player. Key parts of the command line (see the unit for the f
 
 ```text
 mpv --no-config --terminal=no --idle=yes --force-window=yes
-    --vo=gpu --gpu-context=drm --drm-device=/dev/dri/card0 --drm-mode=1920x1080@60
+    --vo=gpu --gpu-context=drm --drm-device=/dev/dri/card0 --drm-mode=1920x1080@50
     --gpu-hwdec-interop=drmprime-overlay
     --drm-draw-plane=overlay --drm-drmprime-video-plane=primary
     --hwdec=v4l2m2m --profile=fast --gpu-dumb-mode=yes
@@ -85,7 +85,7 @@ Why these flags exist (all from measured Pi 3B+ work):
 
 | Flag / setting | Reason |
 | --- | --- |
-| `--vo=gpu --gpu-context=drm --drm-mode=1920x1080@60` | KMS/DRM output without X/Wayland. 60 Hz gives 30 fps content an exact 2:1 cadence; the earlier 50 Hz mode caused systematic judder. |
+| `--vo=gpu --gpu-context=drm --drm-mode=1920x1080@50` | KMS/DRM output without X/Wayland, pinned to the TV's EDID preferred timing (1080p50 on the reference TV, which shows "unsupported signal format" when forced to 60 Hz). 60 Hz gives 30 fps content an exact 2:1 cadence (less judder), so a TV that accepts 60 Hz can switch the mode. |
 | `--gpu-hwdec-interop=drmprime-overlay --drm-draw-plane=overlay --drm-drmprime-video-plane=primary` | Video decoded by the Pi's V4L2 M2M H.264 block goes to the primary DRM plane zero-copy; GUI/OSD is drawn on the overlay plane. No GPU copy/scale for 1080p. |
 | `--hwdec=v4l2m2m --profile=fast` | Hardware decode when possible; cheap software fallback for other codecs (VP9/AV1) without high GPU load. |
 | `--gpu-dumb-mode=yes` | Skips FBO passes the Pi 3B+ does not need to spend cycles on. |
@@ -298,7 +298,7 @@ These are the constraints that shaped the code:
 
 - **1 GB RAM, shared GPU/CPU.** One Python process, one mpv, no Node/JVM/Electron on the Pi. Avoid per-request process spawns on hot paths; `vcgencmd` temperature/status is cached (≈10 s for temperature).
 - **H.264 only in hardware.** V4L2 M2M decodes H.264 zero-copy to DRM_PRIME. VP9/AV1 are decoded on the CPU; `iptv.py` prefers H.264 and ≤ 30 fps when ranking HLS variants. The UI can show a codec warning for non-H.264 live streams.
-- **Display cadence.** KMS mode is pinned to 1920×1080@60 for clean 30 fps cadence. If your TV reports 50 Hz only, adjust `--drm-mode` in the unit and expect different judder characteristics.
+- **Display cadence.** KMS mode is pinned to 1920×1080@50 — the reference TV's EDID preferred timing — because that TV rejects forced 1080p60 with "unsupported signal format". A TV that locks to 60 Hz gets a cleaner 30 fps cadence (2:1) by changing `--drm-mode` to `1920x1080@60` in the unit.
 - **CPU contention.** mpv runs at `Nice=-5` and `CPUWeight=800`; ambient downloads and smart-rotation run at normal priority and are backgrounded/throttled.
 - **Throttling.** `vcgencmd get_throttled` is parsed and surfaced to the phone; the reference hardware's under-voltage events (seen as `0x50005` plus `[drm] Resetting GPU.` in dmesg) come from the power supply/cable, not from CastPanel, and must be fixed at the hardware level.
 - **Cold starts.** Live TV start uses no-buffer/lower-latency options and yt-dlp/web resolving is kept off the main poll loop. The cold-start of an extractor/web page is slower than a direct link; this is expected.

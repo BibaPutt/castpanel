@@ -103,9 +103,32 @@ object AdFreeResolver {
                     vcodec = "", acodec = "", muxed = true),
             )
         }
+        val startedNs = System.nanoTime()
         return try {
             initOnce()
-            val info = StreamInfo.getInfo(url)
+            // YouTube's anonymous-access bot check (LOGIN_REQUIRED) is
+            // intermittent: a short retry usually clears it. Stay well
+            // inside the caller's 20 s resolve timeout.
+            var info: StreamInfo
+            var botTries = 0
+            while (true) {
+                try {
+                    info = StreamInfo.getInfo(url)
+                    break
+                } catch (e: Throwable) {
+                    if (e is kotlinx.coroutines.CancellationException) throw e
+                    val m = e.message ?: ""
+                    val elapsedMs = (System.nanoTime() - startedNs) / 1_000_000
+                    if (m.contains("not a bot", ignoreCase = true) &&
+                        botTries < 2 && elapsedMs < 12_000) {
+                        botTries++
+                        Log.w(TAG, "YouTube bot-check, retry $botTries")
+                        Thread.sleep(900L)
+                        continue
+                    }
+                    throw e
+                }
+            }
             val isLive = info.streamType == StreamType.LIVE_STREAM
             val muxed = info.videoStreams
                 .filter { it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP }
@@ -154,6 +177,8 @@ object AdFreeResolver {
             Log.e(TAG, "resolve failed for $url", e)
             val msg = e.message ?: ""
             val reason = when {
+                msg.contains("not a bot", ignoreCase = true) ->
+                    "YouTube refused anonymous access (bot check) \u2014 wait a moment and try again"
                 msg.contains("age", ignoreCase = true) ||
                     msg.contains("Sign in to confirm", ignoreCase = true) ->
                     "age-restricted videos cannot be resolved"

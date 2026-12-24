@@ -551,6 +551,12 @@ def _fmt_error(stderr, url):
     low = (stderr or "").lower()
     if "drm" in low or "widevine" in low or "protected" in low:
         return "incompatible: this site needs DRM (protected) playback"
+    if ("not a bot" in low or "confirm you" in low
+            or "login_required" in low):
+        # YouTube's anonymous-access bot check (LOGIN_REQUIRED) is NOT
+        # a real login requirement: it clears by itself on a retry.
+        return ("incompatible: YouTube refused anonymous access "
+                "(bot check) - try again")
     if "sign in" in low or "login" in low or "cookies" in low:
         return "incompatible: this site needs a login"
     if "unsupported url" in low:

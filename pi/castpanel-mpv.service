@@ -7,7 +7,15 @@ User=cast
 Group=cast
 SupplementaryGroups=video audio render
 RuntimeDirectory=castpanel
-RuntimeMode=0755
+RuntimeDirectoryMode=0755
+# receiverd resolves every link itself (iptv.py web_resolve) and loads the
+# final stream URLs, so mpv's built-in yt-dlp hook is pure overhead.
+# Dec 24 2026 field failure: mpv hit its default 1024 FD limit and silently
+# dropped the IPC socket (TV stuck, receiverd "Connection refused"). Each
+# ambient playlist load leaves ~2 FDs per photo (308 photos -> ~620 FDs,
+# measured), so a handful of reloads exhausted 1024. A high LimitNOFILE
+# gives ~400 playlist reloads of headroom for long uptimes.
+LimitNOFILE=262144
 # Playback must win over receiverd/ambient work when the SoC throttles.
 Nice=-5
 CPUWeight=800
@@ -18,12 +26,14 @@ CPUWeight=800
 # the full-KMS path from mpv issues #5405/#8545. No GPU copy/scale for
 # 1080p, so V3D load stays low under CPU throttling. Profile fast keeps
 # software-decoded fallbacks cheap; gpu-dumb-mode skips FBO passes.
-# drm-mode=1920x1080@60 gives 30 fps an exact 2:1 cadence (the previous
-# 50 Hz mode caused systematic judder). --script loads the CastPanel OSD
+# drm-mode=1920x1080@50: the living-room TV's EDID preferred timing is
+# 1080p50 and it rejects the forced 60 Hz mode with "unsupported signal
+# format" (field report 2026-12-24). 60 Hz gave 30 fps a 2:1 cadence;
+# 50 Hz is the mode this TV actually locks to. --script loads the CastPanel OSD
 # (watch notices); it is idle-disabled until receiverd enables it.
 # Restart=always is the T06 crash recovery: a dead mpv is restarted by
 # systemd and receiverd re-applies idle.
-ExecStart=/usr/bin/mpv --no-config --terminal=no --idle=yes --force-window=yes --vo=gpu --gpu-context=drm --drm-device=/dev/dri/card0 --drm-mode=1920x1080@60 --gpu-hwdec-interop=drmprime-overlay --drm-draw-plane=overlay --drm-drmprime-video-plane=primary --hwdec=v4l2m2m --profile=fast --gpu-dumb-mode=yes --ao=alsa --audio-device=alsa/plughw:CARD=vc4hdmi,DEV=0 --audio-buffer=0.5 --cache=no --demuxer-max-bytes=64MiB --demuxer-max-back-bytes=8MiB --image-display-duration=inf --osd-level=1 --osd-font-size=30 --osd-duration=5000 --video-sync=audio --alang=en,eng,english --script=/opt/castpanel/castpanel-stats.lua --input-ipc-server=/run/castpanel/mpv.sock
+ExecStart=/usr/bin/mpv --no-config --terminal=no --idle=yes --force-window=yes --vo=gpu --gpu-context=drm --drm-device=/dev/dri/card0 --drm-mode=1920x1080@50 --gpu-hwdec-interop=drmprime-overlay --drm-draw-plane=overlay --drm-drmprime-video-plane=primary --hwdec=v4l2m2m --profile=fast --gpu-dumb-mode=yes --ao=alsa --audio-device=alsa/plughw:CARD=vc4hdmi,DEV=0 --audio-buffer=0.5 --cache=no --demuxer-max-bytes=64MiB --demuxer-max-back-bytes=8MiB --image-display-duration=inf --osd-level=1 --osd-font-size=30 --osd-duration=5000 --video-sync=audio --alang=en,eng,english --ytdl=no --script=/opt/castpanel/castpanel-stats.lua --input-ipc-server=/run/castpanel/mpv.sock
 Restart=always
 RestartSec=1
 

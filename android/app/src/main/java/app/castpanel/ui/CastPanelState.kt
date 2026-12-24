@@ -18,6 +18,7 @@ import app.castpanel.data.WhitelistStore
 import app.castpanel.adfree.AdFreeResolver
 import app.castpanel.adfree.LinkStreamPicker
 import app.castpanel.adfree.ResolveResult
+import app.castpanel.adfree.extractUrl
 import app.castpanel.control.AppLog
 import app.castpanel.control.PhoneApiServer
 import app.castpanel.net.AmbientClient
@@ -1266,18 +1267,16 @@ class CastPanelState(context: Context) {
         } ?: ResolveResult.Failed("timed out after 20 s")
         when (result) {
             is ResolveResult.Failed -> {
-                val trimmed = text.trim()
-                val isWeb = trimmed.startsWith("http://", true) ||
-                    trimmed.startsWith("https://", true)
-                if (isWeb) {
+                val webUrl = extractUrl(text)
+                if (webUrl != null) {
                     // Website / direct URL fallback: the TV resolves the page
                     // (yt-dlp) or plays a direct media URL, then answers with
                     // session.state playing or a clear error.
                     _linkIsWeb.value = true
                     _linkState.value = LinkUiState.WaitingPiAck
-                    lastLinkText = trimmed
-                    lastLinkKey = trimmed.take(120)
-                    control.sendJson(WsProtocol.webPlay(trimmed))
+                    lastLinkText = webUrl
+                    lastLinkKey = webUrl.take(120)
+                    control.sendJson(WsProtocol.webPlay(webUrl))
                     linkAckJob = scope.launch {
                         delay(LINK_WEB_ACK_TIMEOUT_MS)
                         if (_linkState.value is LinkUiState.WaitingPiAck) {

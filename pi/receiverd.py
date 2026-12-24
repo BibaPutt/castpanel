@@ -3355,12 +3355,44 @@ def _link_thumbnail(url, explicit=""):
     return ""
 
 
+def _display_connected():
+    """True when a DRM connector (HDMI) is connected to a display.
+
+    With the TV off / HDMI unplugged mpv cannot initialize its DRM
+    video output and never starts the link (no time-pos), so the old
+    code sat 75 s in the buffer wait before failing. Fail fast with an
+    honest error instead. No /sys/class/drm (dev machine) -> don't block."""
+    try:
+        base = "/sys/class/drm"
+        names = os.listdir(base)
+    except Exception:
+        return True
+    cards = [n for n in names if n.startswith("card") and "-" in n]
+    if not cards:
+        return True
+    for n in cards:
+        try:
+            with open(os.path.join(base, n, "status")) as fh:
+                if fh.read().strip() == "connected":
+                    return True
+        except Exception:
+            continue
+    return False
+
+
 def start_link_player(url, audio_url, title, vcodec="", skip_segments=None,
                       rung="", bitrate_bps=0, start_pos=0.0, reresolve=False,
                       fast=False, thumb="", is_live=False, referrer=""):
     """Lane AF-2 via the ONE mpv (WH021): per-file hwdec/cache, loadfile
     replace, ack `playing` only after a real time-pos (WH015 section 3
     honesty). Returns (ok, err)."""
+    if not _display_connected():
+        # Bump gen (callers require pre + 1) so the error ack is delivered.
+        with CAST_LOCK:
+            STATE.session_gen += 1
+        log("link start refused: no HDMI display connected (TV off / cable?)")
+        return False, ("incompatible: the TV screen has no signal "
+                       "(TV is off or HDMI is disconnected)")
     segs = []
     for item in list(skip_segments or [])[:64]:
         try:
